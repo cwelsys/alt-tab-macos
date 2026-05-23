@@ -85,7 +85,6 @@ class TilesView {
     }
 
     static func lockSearchMode() {
-        if !ProFeature.lockSearchInSwitcher.attemptUse() { return }
         if searchMode == .editing {
             searchMode = .locked
             updateSearchFieldEditability()
@@ -96,7 +95,6 @@ class TilesView {
     }
 
     static func enableSearchEditing() {
-        if !ProFeature.searchInSwitcher.attemptUse() { return }
         guard searchMode != .editing else {
             placeSearchCaretAtEnd()
             return

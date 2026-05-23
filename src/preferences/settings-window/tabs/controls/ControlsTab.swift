@@ -461,9 +461,7 @@ class ControlsTab {
             index: index,
             valueAtIndex: { AppearanceSizePreference.allCases[$0].indexAsString },
             globalIndex: { Preferences.appearanceSize.index },
-            onChange: { _ in
-                extraAction()
-            })
+            onChange: extraAction)
         let sizeUnlink = makeUnlinkButton("appearanceSizeOverride", index)
         table.addRow(leftText: NSLocalizedString("Size", comment: ""), rightViews: [sizeControl, sizeUnlink])
         // Theme (segmented control; not Pro-gated)
@@ -493,9 +491,7 @@ class ControlsTab {
             index: index,
             valueAtIndex: { ShortcutStylePreference.allCases[$0].indexAsString },
             globalIndex: { Preferences.shortcutStyle.index },
-            onChange: { _ in
-                extraAction()
-            })
+            onChange: extraAction)
         let shortcutStyleUnlink = makeUnlinkButton("shortcutStyleOverride", index)
         table.addRow(leftText: NSLocalizedString("After keys are released", comment: ""), rightViews: [shortcutStyleControl, shortcutStyleUnlink])
         // Preview selected window
