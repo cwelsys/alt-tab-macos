@@ -539,10 +539,6 @@ class SettingsWindow: NSWindow {
     private func collectSearchContent(_ root: NSView,
                                       _ textValues: inout [String],
                                       _ highlightTargets: inout [SettingsSearchHighlightTarget]) {
-        if root is ProBadgeView {
-            textValues.append(NSLocalizedString("Pro", comment: ""))
-            return
-        }
         if let textField = root as? NSTextField {
             let value = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if !value.isEmpty {
