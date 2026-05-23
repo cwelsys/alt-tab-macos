@@ -231,12 +231,28 @@ class Window {
         }
     }
 
+    private func preemptCrossSpaceAnimationIfNeeded() {
+        guard Preferences.skipSpaceSwitchAnimation else { return }
+        guard !isOnAllSpaces else { return }
+        guard let targetSpaceId = spaceIds.first, targetSpaceId != CGSSpaceID.max else { return }
+        guard targetSpaceId != Spaces.currentSpaceId else { return }
+        guard let screenSpaces = Spaces.screenSpacesMap.values.first(where: {
+            $0.contains(targetSpaceId) && $0.contains(Spaces.currentSpaceId)
+        }) else { return }
+        guard let currentIdx = screenSpaces.firstIndex(of: Spaces.currentSpaceId),
+              let targetIdx = screenSpaces.firstIndex(of: targetSpaceId) else { return }
+        let steps = abs(targetIdx - currentIdx)
+        let direction: InstantSpaceSwipeDirection = targetIdx > currentIdx ? .right : .left
+        InstantSpaceSwipe.fire(direction, steps: steps)
+    }
+
     func focus() {
         if let altTabWindow = altTabWindow() {
             App.shared.activate(ignoringOtherApps: true)
             altTabWindow.makeKeyAndOrderFront(nil)
             WindowThumbnails.previewSelectedIfNeeded()
         } else if isWindowlessApp || cgWindowId == nil || Preferences.onlyShowApplications() {
+            preemptCrossSpaceAnimationIfNeeded()
             if let bundleUrl = application.bundleURL, isWindowlessApp {
                 if (try? NSWorkspace.shared.launchApplication(at: bundleUrl, configuration: [:])) == nil {
                     application.runningApplication.activate(options: .activateAllWindows)
@@ -249,6 +265,7 @@ class Window {
             // macOS bug: when switching to a System Preferences window in another space, it switches to that space,
             // but quickly switches back to another window in that space
             // You can reproduce this buggy behaviour by clicking on the dock icon, proving it's an OS bug
+            preemptCrossSpaceAnimationIfNeeded()
             BackgroundWork.accessibilityCommandsQueue.addOperation { [weak self] in
                 guard let self else { return }
                 var psn = ProcessSerialNumber()
