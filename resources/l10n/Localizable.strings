@@ -713,6 +713,9 @@
 "Size" = "Size";
 
 /* No comment provided by engineer. */
+"Skip macOS animation when focusing a window on another Space" = "Skip macOS animation when focusing a window on another Space";
+
+/* No comment provided by engineer. */
 "Skipped" = "Skipped";
 
 /* No comment provided by engineer. */
