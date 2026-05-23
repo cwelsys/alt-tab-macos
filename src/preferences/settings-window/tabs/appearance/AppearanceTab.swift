@@ -372,11 +372,9 @@ class AppearanceTab: NSObject {
     static var animationsSheet: AnimationsSheet!
     static var previewSelectedWindowRowInfo: TableGroupView.RowInfo!
 
-    // References used by `refreshProLockUi()` to update Pro-lock affordances while Settings stays open.
     private static weak var styleButtonsStack: NSStackView?
     private static weak var sizeControlRef: NSSegmentedControl?
     private static weak var shortcutStyleControlRef: NSSegmentedControl?
-    private static var proLockObserver: NSObjectProtocol?
 
     /// One icon button per overridable preference, parked at the trailing edge of each row (same
     /// position as the "unlink" icon in the per-shortcut Appearance section in `ControlsTab`).
@@ -389,20 +387,10 @@ class AppearanceTab: NSObject {
         animationsButton = NSButton(title: NSLocalizedString("Animations…", comment: ""), target: self, action: #selector(showAnimationsSheet))
         customizeStyleSheet = CustomizeStyleSheet()
         animationsSheet = AnimationsSheet()
-        if proLockObserver == nil {
-            proLockObserver = NotificationCenter.default.addObserver(
-                forName: ProTransitionManager.proLockStateDidChangeNotification,
-                object: nil, queue: .main
-            ) { _ in refreshProLockUi() }
-        }
         return makeView()
     }
 
     static func cleanup() {
-        if let observer = proLockObserver {
-            NotificationCenter.default.removeObserver(observer)
-            proLockObserver = nil
-        }
         // Don't call .close() — NSWindow's default `isReleasedWhenClosed = true` interacts
         // badly with our manual nil-out and causes double-release. ARC reclaims the sheet
         // when the static ref is nilled.
@@ -589,30 +577,4 @@ class AppearanceTab: NSObject {
     @objc static func showAnimationsSheet() {
         SettingsWindow.shared.beginSheetWithSearchHighlight(animationsSheet)
     }
-
-
-
-
-    /// Re-sync the 3 Pro-aware controls to the currently-stored preferences and the ghost state.
-    /// Called when `ProTransitionManager.proLockStateDidChangeNotification` fires so a live Settings
-    /// window updates immediately after Pro locks/unlocks (instead of requiring a reopen).
-    static func refreshProLockUi() {
-        if let styleButtons = styleButtonsStack {
-            let storedStyle = CachedUserDefaults.intFromMacroPref("appearanceStyle", AppearanceStylePreference.allCases)
-            for (index, view) in styleButtons.arrangedSubviews.enumerated() {
-                guard let buttonView = view as? ImageTextButtonView else { continue }
-                buttonView.state = (index == storedStyle) ? .on : .off
-            }
-        }
-        if let sizeControl = sizeControlRef {
-            let storedSize: AppearanceSizePreference = CachedUserDefaults.macroPref("appearanceSize", AppearanceSizePreference.allCases)
-            sizeControl.selectedSegment = storedSize.index
-        }
-        if let control = shortcutStyleControlRef {
-            let storedShortcut: ShortcutStylePreference = CachedUserDefaults.macroPref("shortcutStyle", ShortcutStylePreference.allCases)
-            control.selectedSegment = storedShortcut.index
-        }
-    }
-
-
 }

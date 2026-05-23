@@ -279,9 +279,6 @@ class Preferences {
         all[indexToName(baseName, index)] != nil
     }
 
-    /// Remove an override (the user "unlinks" it from the global). For the 3 Pro-gated overrides on
-    /// shortcut 0, also clear the remembered Pro index in `ProTransitionState` — otherwise an
-    /// unrelated unlock pass would re-create the override from that snapshot.
     static func removeOverride(_ baseName: String, _ index: Int) {
         remove(indexToName(baseName, index))
     }

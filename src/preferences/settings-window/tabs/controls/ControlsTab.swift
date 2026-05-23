@@ -133,8 +133,6 @@ class ControlsTab {
         refreshShortcutControlsDisplay()
     }
 
-    private static var proLockObserver: NSObjectProtocol?
-
     static func initTab() -> NSView {
         shortcutEditorViews = (0..<Preferences.maxShortcutCount).map { shortcutTab($0) }
         gestureEditorView = gestureTab(Preferences.gestureIndex)
@@ -149,27 +147,10 @@ class ControlsTab {
         additionalControlsSheet = AdditionalControlsSheet()
         refreshShortcutUi()
         (0..<Preferences.shortcutCount).forEach { initializeShortcutRecorderState($0) }
-        if proLockObserver == nil {
-            proLockObserver = NotificationCenter.default.addObserver(
-                forName: ProTransitionManager.proLockStateDidChangeNotification,
-                object: nil, queue: .main
-            ) { _ in
-                refreshShortcutUi()
-                // The 3 Pro-gated index-0 overrides may have been snapshot+downgraded by
-                // `ProTransitionState.onProLockEngaged`; the bound segmented/radio controls hold
-                // the now-stale pre-downgrade value. Resync them to the current stored value so
-                // the UI reflects the locked state without requiring a Settings reopen.
-                refreshGatedOverrideControlsFromStored()
-            }
-        }
         return view
     }
 
     static func cleanup() {
-        if let observer = proLockObserver {
-            NotificationCenter.default.removeObserver(observer)
-            proLockObserver = nil
-        }
         if let observer = shortcutRowsScrollObserver {
             NotificationCenter.default.removeObserver(observer)
             shortcutRowsScrollObserver = nil
@@ -664,22 +645,6 @@ class ControlsTab {
             (control as? Switch)?.setSilently(Preferences.previewSelectedWindow ? .on : .off)
         default: break
         }
-    }
-
-    /// Resnap the 3 Pro-gated index-0 override controls to their currently-stored UserDefaults value.
-    /// Used after a Pro lock/unlock transition: `ProTransitionState.onProLockEngaged` writes
-    /// `appearanceStyleOverride` / etc. to the free equivalent, but the segmented/radio controls
-    /// still hold the user's pre-lock selection. Reading from UserDefaults catches them up.
-    private static func refreshGatedOverrideControlsFromStored() {
-        let styleKey = Preferences.indexToName("appearanceStyleOverride", 0)
-        if let style = overrideControls[styleKey] {
-            let stored = CachedUserDefaults.intFromMacroPref(styleKey, AppearanceStylePreference.allCases)
-            syncRadioButtons(style, to: stored)
-        }
-        let sizeKey = Preferences.indexToName("appearanceSizeOverride", 0)
-        (overrideControls[sizeKey] as? NSSegmentedControl)?.selectedSegment = CachedUserDefaults.intFromMacroPref(sizeKey, AppearanceSizePreference.allCases)
-        let shortcutStyleKey = Preferences.indexToName("shortcutStyleOverride", 0)
-        (overrideControls[shortcutStyleKey] as? NSSegmentedControl)?.selectedSegment = CachedUserDefaults.intFromMacroPref(shortcutStyleKey, ShortcutStylePreference.allCases)
     }
 
     /// Iterate every override control and resnap the ones whose key isn't overridden to the global.
