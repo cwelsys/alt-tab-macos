@@ -1,22 +1,23 @@
 import Cocoa
 import Sparkle
+import UniformTypeIdentifiers
 
 class GeneralTab {
     static var menubarIconDropdown: NSPopUpButton?
+    static var menuIconShownToggle: Switch?
     static var updatesPolicyDropdown: NSPopUpButton?
     static var crashPolicyDropdown: NSPopUpButton?
     static var policyLock = false
-    private static var menubarIsVisibleObserver: NSKeyValueObservation?
 
     static func initTab() -> NSView {
         let startAtLogin = TableGroupView.Row(leftTitle: NSLocalizedString("Start at login", comment: ""),
             rightViews: [LabelAndControl.makeSwitch("startAtLogin")])
         menubarIconDropdown = LabelAndControl.makeDropdown("menubarIcon", MenubarIconPreference.allCases)
-        let menuIconShownToggle = LabelAndControl.makeSwitch("menubarIconShown")
+        menuIconShownToggle = LabelAndControl.makeSwitch("menubarIconShown")
         let menubarIcon = TableGroupView.Row(leftTitle: NSLocalizedString("Menubar icon", comment: ""),
             rightViews: [
                 menubarIconDropdown!,
-                menuIconShownToggle,
+                menuIconShownToggle!,
             ])
         let language = TableGroupView.Row(leftTitle: NSLocalizedString("Language", comment: ""),
             rightViews: [LabelAndControl.makeDropdown("language", LanguagePreference.allCases, extraAction: setLanguageCallback)])
@@ -28,15 +29,14 @@ class GeneralTab {
             rightViews: [crashPolicyDropdown!])
         for i in 0..<MenubarIconPreference.allCases.count {
             let image = NSImage.initCopy("menubar-\(i)")
-            image.isTemplate = i < 2
+            image.isTemplate = MenubarIconPreference.allCases[i].isTemplate
             image.size = NSSize(width: 22, height: 22)
             menubarIconDropdown!.item(at: i)!.image = image
         }
         let cell = menubarIconDropdown!.cell! as! NSPopUpButtonCell
         cell.bezelStyle = .regularSquare
         cell.arrowPosition = .arrowAtBottom
-        cell.imagePosition = .imageOverlaps
-        enableDraggingOffMenubarIcon(menuIconShownToggle)
+        cell.imagePosition = .imageOnly
         let captureWindowsInBackground = TableGroupView.Row(leftTitle: NSLocalizedString("Capture windows in the background", comment: ""),
             subTitle: NSLocalizedString("When disabled, avoids the macOS purple screen-recording indicator, and avoids flickers when playing DRM video. Thumbnails will be less up-to-date.", comment: ""),
             rightViews: [LabelAndControl.makeSwitch("captureWindowsInBackground")])
@@ -59,7 +59,7 @@ class GeneralTab {
         importButton.onAction = { _ in importSettings() }
         let resetButton = NSButton(title: NSLocalizedString("Reset settings and restart…", comment: ""), target: nil, action: nil)
         resetButton.bezelStyle = .rounded
-        if #available(macOS 11.0, *) { resetButton.hasDestructiveAction = true }
+        resetButton.hasDestructiveAction = true
         resetButton.onAction = { _ in resetPreferences() }
         let tools = StackView([exportButton, importButton, resetButton], .horizontal)
         let view = TableGroupSetView(originalViews: [table, tools], padding: 0, bottomPadding: 0)
@@ -67,9 +67,8 @@ class GeneralTab {
     }
 
     static func cleanup() {
-        // KVO observer is invalidated by nil-out
-        menubarIsVisibleObserver = nil
         menubarIconDropdown = nil
+        menuIconShownToggle = nil
         updatesPolicyDropdown = nil
         crashPolicyDropdown = nil
     }
@@ -81,17 +80,6 @@ class GeneralTab {
         crashPolicyDropdown?.selectItem(at: CachedUserDefaults.intFromMacroPref("crashPolicy", CrashPolicyPreference.allCases))
     }
 
-    private static func enableDraggingOffMenubarIcon(_ menuIconShownToggle: Switch) {
-        Menubar.statusItem.behavior = .removalAllowed
-        menubarIsVisibleObserver = Menubar.statusItem.observe(\.isVisible, options: [.old, .new]) { _, change in
-            Logger.debug { "---- \(change)" }
-            if change.oldValue == true && change.newValue == false {
-                menuIconShownToggle.state = .off
-                LabelAndControl.controlWasChanged(menuIconShownToggle, nil)
-            }
-        }
-    }
-
     @objc static func resetPreferences() {
         let alert = NSAlert()
         alert.alertStyle = .critical
@@ -100,7 +88,7 @@ class GeneralTab {
         let cancelButton = alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
         cancelButton.keyEquivalent = "\u{1b}" // Escape
         let resetButton = alert.addButton(withTitle: NSLocalizedString("Reset settings and restart", comment: ""))
-        if #available(macOS 11.0, *) { resetButton.hasDestructiveAction = true }
+        resetButton.hasDestructiveAction = true
         if alert.runModal() == .alertSecondButtonReturn {
             Preferences.resetAll()
             App.restart()
@@ -117,14 +105,14 @@ class GeneralTab {
     private static func exportSettings() {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(App.bundleIdentifier).plist"
-        panel.allowedFileTypes = ["plist"]
+        panel.allowedContentTypes = [.propertyList]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         NSDictionary(dictionary: Preferences.all).write(to: url, atomically: true)
     }
 
     private static func importSettings() {
         let panel = NSOpenPanel()
-        panel.allowedFileTypes = ["plist"]
+        panel.allowedContentTypes = [.propertyList]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard let dict = NSDictionary(contentsOf: url) as? [String: Any] else {
@@ -150,12 +138,9 @@ class GeneralTab {
         }
     }
 
+    // periphery:ignore:parameters sender - LabelAndControl callback signature
     static func setLanguageCallback(_ sender: NSControl) {
-        if Preferences.language == .systemDefault {
-            UserDefaults.standard.removeObject(forKey: "AppleLanguages")
-        } else {
-            UserDefaults.standard.set([Preferences.language.appleLanguageCode!], forKey: "AppleLanguages")
-        }
+        Preferences.language.applyToAppleLanguages()
         // Inform the user that the app needs to restart to apply the language change
         let alert = NSAlert()
         alert.alertStyle = .informational

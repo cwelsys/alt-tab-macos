@@ -1,11 +1,5 @@
 import Cocoa
 
-/// An overlay view that lets clicks pass through to views behind it. Used for the Pro-lock ghost
-/// overlay on the `.auto` size segment so the underlying segmented control still receives the click.
-class NonHitTestingView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
 struct ShowHideRowInfo {
     var rowId: String!
     var uncheckedImage: String!
@@ -19,6 +13,10 @@ struct ShowHideRowInfo {
 class IllustratedImageThemeView: ClickHoverImageView {
     override var acceptsFirstResponder: Bool { false }
     static let padding = CGFloat(4)
+    /// Shown when the current Appearance style doesn't support a Show/Hide option (the illustration
+    /// is for another style). Exposed so `CustomizeStyleSheet.searchableStrings` can reference it
+    /// without re-`NSLocalizedString`-ing the same English text.
+    static let placeholderLabelText = NSLocalizedString("Applies in other Appearances", comment: "")
     var style: AppearanceStylePreference!
     var theme: String!
     var imageName: String!
@@ -28,11 +26,26 @@ class IllustratedImageThemeView: ClickHoverImageView {
     /// Loads an illustration from the bundle without going through `NSImage(named:)`'s global
     /// named cache (which never releases). Pairs with `cacheMode = .never` so the per-image scaled
     /// bitmap cache is also disabled. Lets ARC reclaim the bitmap when no view holds the image.
+    ///
+    /// The bundled file is deterministic, but the *load* isn't: the bundle lookup and the file open
+    /// both touch the filesystem and can fail transiently (Sparkle swapping the `.app` mid-update,
+    /// app-translocation I/O hiccups, file-descriptor exhaustion). A crash report (SIGTRAP on the
+    /// force-unwrap this used to feed) proved it happens in the wild, so we retry once: a one-off
+    /// blip resolves to the real image rather than nil.
     static func loadIllustration(_ name: String) -> NSImage? {
-        guard let path = Bundle.main.path(forResource: "\(name)@2x", ofType: "heic") else { return nil }
-        let image = NSImage(contentsOfFile: path)
-        image?.cacheMode = .never
-        return image
+        guard let path = Bundle.main.path(forResource: "\(name)@2x", ofType: "heic") else {
+            Logger.error { "illustration missing from bundle: \(name)" }
+            return nil
+        }
+        for attempt in 1...2 {
+            if let image = NSImage(contentsOfFile: path) {
+                image.cacheMode = .never
+                return image
+            }
+            Logger.warning { "illustration load failed (attempt \(attempt)): \(name)" }
+        }
+        Logger.error { "illustration unavailable after retry: \(name)" }
+        return nil
     }
 
     init(_ style: AppearanceStylePreference, _ width: CGFloat) {
@@ -40,7 +53,12 @@ class IllustratedImageThemeView: ClickHoverImageView {
         // We will implement it later; for now, use the light theme.
         let theme = "light"
         let imageName = IllustratedImageThemeView.getConcatenatedImageName(style, theme)
-        let imageView = NSImageView(image: IllustratedImageThemeView.loadIllustration(imageName)!)
+        // `loadIllustration` retries a transient miss, so it should virtually always return the real
+        // image. Still don't force-unwrap: a persistent failure must degrade to a blank tile, not
+        // crash the whole app when the user opens the Customize sheet (matches the other call sites,
+        // which assign the optional straight to `.image`).
+        let imageView = NSImageView()
+        imageView.image = IllustratedImageThemeView.loadIllustration(imageName)
         imageView.translatesAutoresizingMaskIntoConstraints = false
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.wantsLayer = true
@@ -62,7 +80,7 @@ class IllustratedImageThemeView: ClickHoverImageView {
             imageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: IllustratedImageThemeView.padding),
             imageView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -IllustratedImageThemeView.padding),
         ])
-        let placeholder = NSTextField(labelWithString: NSLocalizedString("Applies in other Appearances", comment: ""))
+        let placeholder = NSTextField(labelWithString: IllustratedImageThemeView.placeholderLabelText)
         placeholder.font = NSFont.systemFont(ofSize: NSFont.systemFontSize + 3)
         placeholder.textColor = .secondaryLabelColor
         placeholder.alignment = .center
@@ -77,8 +95,10 @@ class IllustratedImageThemeView: ClickHoverImageView {
         ])
         placeholderLabel = placeholder
         highlight(false)
-        onClick = { (event, view) in
-            self.highlight(false)
+        // [weak self]: `onClick` is our own stored property, so a strong capture keeps this view alive
+        // forever, along with the decoded illustration `loadIllustration` works to keep reclaimable.
+        onClick = { [weak self] (event, view) in
+            self?.highlight(false)
         }
     }
 
@@ -146,6 +166,14 @@ class IllustratedImageThemeView: ClickHoverImageView {
 }
 
 class ShowHideIllustratedView {
+    // Row labels exposed so `CustomizeStyleSheet.searchableStrings` can reference them without
+    // duplicating `NSLocalizedString` calls. Each is the single source of truth for that row's
+    // localized text; `setupItems` below uses these constants when building the rows.
+    static let hideStatusIconsLabel = NSLocalizedString("Hide status icons", comment: "")
+    static let hideStatusIconsSubtitle = NSLocalizedString("AltTab will show if the window is currently minimized or fullscreen with a status icon.", comment: "")
+    static let hideSpaceNumberLabelsLabel = NSLocalizedString("Hide Space number labels", comment: "")
+    static let hideColoredCirclesLabel = NSLocalizedString("Hide colored circles on mouse hover", comment: "")
+
     private let style: AppearanceStylePreference
     private var showHideRows = [ShowHideRowInfo]()
     var illustratedImageView: IllustratedImageThemeView!
@@ -180,8 +208,8 @@ class ShowHideIllustratedView {
         hideStatusIcons.uncheckedImage = "show_status_icons"
         hideStatusIcons.checkedImage = "hide_status_icons"
         hideStatusIcons.supportedStyles = [.thumbnails, .titles]
-        hideStatusIcons.leftViews = [TableGroupView.makeText(NSLocalizedString("Hide status icons", comment: ""))]
-        hideStatusIcons.subTitle = NSLocalizedString("AltTab will show if the window is currently minimized or fullscreen with a status icon.", comment: "")
+        hideStatusIcons.leftViews = [TableGroupView.makeText(ShowHideIllustratedView.hideStatusIconsLabel)]
+        hideStatusIcons.subTitle = ShowHideIllustratedView.hideStatusIconsSubtitle
         hideStatusIcons.rightViews.append(LabelAndControl.makeInfoButton(searchableTooltipTexts: [hideStatusIcons.subTitle!], onMouseEntered: { event, view in
             Popover.shared.show(event: event, positioningView: view, message: hideStatusIcons.subTitle!)
         }, onMouseExited: { event, view in
@@ -196,7 +224,7 @@ class ShowHideIllustratedView {
         hideSpaceNumberLabels.uncheckedImage = "show_space_number_labels"
         hideSpaceNumberLabels.checkedImage = "hide_space_number_labels"
         hideSpaceNumberLabels.supportedStyles = [.thumbnails, .titles]
-        hideSpaceNumberLabels.leftViews = [TableGroupView.makeText(NSLocalizedString("Hide Space number labels", comment: ""))]
+        hideSpaceNumberLabels.leftViews = [TableGroupView.makeText(ShowHideIllustratedView.hideSpaceNumberLabelsLabel)]
         hideSpaceNumberLabels.rightViews.append(LabelAndControl.makeSwitch(hideSpaceNumberLabels.rowId, extraAction: { sender in
             self.onCheckboxClicked(sender: sender, rowId: hideSpaceNumberLabels.rowId)
         }))
@@ -206,7 +234,7 @@ class ShowHideIllustratedView {
         hideColoredCircles.uncheckedImage = "show_colored_circles"
         hideColoredCircles.checkedImage = "hide_colored_circles"
         hideColoredCircles.supportedStyles = [.thumbnails]
-        hideColoredCircles.leftViews = [TableGroupView.makeText(NSLocalizedString("Hide colored circles on mouse hover", comment: ""))]
+        hideColoredCircles.leftViews = [TableGroupView.makeText(ShowHideIllustratedView.hideColoredCirclesLabel)]
         hideColoredCircles.rightViews.append(LabelAndControl.makeSwitch(hideColoredCircles.rowId, extraAction: { sender in
             self.onCheckboxClicked(sender: sender, rowId: hideColoredCircles.rowId)
         }))
@@ -340,20 +368,8 @@ class Popover: NSPopover {
             label.attributedStringValue = attributed
             return
         }
-        ranges.compactMap {
-            characterRangeToNSRange($0, in: currentMessage)
-        }.forEach {
-            attributed.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.5), range: $0)
-            attributed.addAttribute(.foregroundColor, value: NSColor(calibratedWhite: 0.12, alpha: 1), range: $0)
-        }
+        SettingsSearchHighlight.applyInlineHighlight(to: attributed, ranges: ranges, in: currentMessage)
         label.attributedStringValue = attributed
-    }
-
-    private func characterRangeToNSRange(_ range: Range<Int>, in text: String) -> NSRange? {
-        if range.lowerBound < 0 || range.upperBound > text.count || range.isEmpty { return nil }
-        let start = text.index(text.startIndex, offsetBy: range.lowerBound)
-        let end = text.index(text.startIndex, offsetBy: range.upperBound)
-        return NSRange(start..<end, in: text)
     }
 }
 
@@ -366,15 +382,18 @@ extension Popover: NSPopoverDelegate {
 }
 
 class AppearanceTab: NSObject {
+    // Localized labels for the per-setting rows. Exposed so `ShortcutEditor.AppearancePane`
+    // (the per-shortcut override pane) can reference the same string for each conceptual
+    // setting instead of re-`NSLocalizedString`-ing them.
+    static let labelSize = NSLocalizedString("Size", comment: "")
+    static let labelTheme = NSLocalizedString("Theme", comment: "")
+    static let labelShortcutStyle = NSLocalizedString("After keys are released", comment: "")
+    static let labelPreviewSelectedWindow = NSLocalizedString("Preview selected window", comment: "")
+
     static var customizeStyleButton: NSButton!
     static var animationsButton: NSButton!
     static var customizeStyleSheet: CustomizeStyleSheet!
     static var animationsSheet: AnimationsSheet!
-    static var previewSelectedWindowRowInfo: TableGroupView.RowInfo!
-
-    private static weak var styleButtonsStack: NSStackView?
-    private static weak var sizeControlRef: NSSegmentedControl?
-    private static weak var shortcutStyleControlRef: NSSegmentedControl?
 
     /// One icon button per overridable preference, parked at the trailing edge of each row (same
     /// position as the "unlink" icon in the per-shortcut Appearance section in `ControlsTab`).
@@ -385,8 +404,9 @@ class AppearanceTab: NSObject {
     static func initTab() -> NSView {
         customizeStyleButton = NSButton(title: getCustomizeStyleButtonTitle(), target: self, action: #selector(showCustomizeStyleSheet))
         animationsButton = NSButton(title: NSLocalizedString("Animations…", comment: ""), target: self, action: #selector(showAnimationsSheet))
-        customizeStyleSheet = CustomizeStyleSheet()
-        animationsSheet = AnimationsSheet()
+        // Sheets are constructed lazily on first show — see `showCustomizeStyleSheet` /
+        // `showAnimationsSheet`. Pre-build search is satisfied by the sheets' static
+        // `searchableStrings`, consulted through `SettingsSearchIndex`.
         return makeView()
     }
 
@@ -398,7 +418,6 @@ class AppearanceTab: NSObject {
         animationsButton = nil
         customizeStyleSheet = nil
         animationsSheet = nil
-        previewSelectedWindowRowInfo = nil
         overrideInfoIcons.removeAll()
     }
 
@@ -422,11 +441,9 @@ class AppearanceTab: NSObject {
             width: SettingsWindow.contentWidth)
         let styleButtons = LabelAndControl.makeImageRadioButtons("appearanceStyle", AppearanceStylePreference.allCases, extraAction: { _ in
             toggleCustomizeStyleButton()
-            updatePreviewSelectedWindowState()
             ControlsTab.syncOverrideControlsToGlobal()
             refreshAllOverrideInfoLabels()
         }, buttonSpacing: 10)
-        styleButtonsStack = styleButtons
         // For the style row, the control is a horizontal stack of style cards centered in the row.
         // Wrap [styleButtons, overrideIcon] in another HStack so the icon trails the cards — same
         // pattern the per-shortcut Appearance section uses for its style + unlink pair.
@@ -440,10 +457,9 @@ class AppearanceTab: NSObject {
             ControlsTab.syncOverrideControlsToGlobal()
             refreshAllOverrideInfoLabels()
         })
-        sizeControlRef = sizeControl
-        table.addRow(leftText: NSLocalizedString("Size", comment: ""),
+        table.addRow(leftText: AppearanceTab.labelSize,
             rightViews: [sizeControl, makeOverrideIcon("appearanceSizeOverride")])
-        table.addRow(leftText: NSLocalizedString("Theme", comment: ""),
+        table.addRow(leftText: AppearanceTab.labelTheme,
             rightViews: [LabelAndControl.makeSegmentedControl("appearanceTheme", AppearanceThemePreference.allCases, segmentWidth: 105, extraAction: { _ in
                 ControlsTab.syncOverrideControlsToGlobal()
                 refreshAllOverrideInfoLabels()
@@ -463,17 +479,8 @@ class AppearanceTab: NSObject {
         // `arrow.triangle.branch` rotated 180° — reads as "this value has branches going
         // downward to other shortcuts". Visually distinct from the chain-link unlink button.
         let image = NSImage.fromSymbol(.arrowTriangleBranch, pointSize: 14, rotated180: true)
-        let button = NSButton(image: image, target: self, action: #selector(overrideInfoClicked(_:)))
+        let button = LabelAndControl.makeOverrideSymbolButton(image, target: self, action: #selector(overrideInfoClicked(_:)))
         button.identifier = NSUserInterfaceItemIdentifier(overrideBaseName)
-        button.bezelStyle = .regularSquare
-        button.isBordered = false
-        if #available(macOS 10.14, *) {
-            button.contentTintColor = .controlAccentColor
-        }
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.widthAnchor.constraint(equalToConstant: 20).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 20).isActive = true
-        button.isHidden = true
         overrideInfoIcons[overrideBaseName] = button
         return button
     }
@@ -521,8 +528,7 @@ class AppearanceTab: NSObject {
             ControlsTab.syncOverrideControlsToGlobal()
             refreshAllOverrideInfoLabels()
         })
-        shortcutStyleControlRef = control
-        table.addRow(leftText: NSLocalizedString("After keys are released", comment: ""),
+        table.addRow(leftText: AppearanceTab.labelShortcutStyle,
             rightViews: [control, makeOverrideIcon("shortcutStyleOverride")])
     }
 
@@ -531,28 +537,8 @@ class AppearanceTab: NSObject {
             ControlsTab.syncOverrideControlsToGlobal()
             refreshAllOverrideInfoLabels()
         })
-        previewSelectedWindowRowInfo = table.addRow(leftText: NSLocalizedString("Preview selected window", comment: ""),
+        _ = table.addRow(leftText: AppearanceTab.labelPreviewSelectedWindow,
             rightViews: [switchControl, makeOverrideIcon("previewFocusedWindowOverride")])
-        updatePreviewSelectedWindowState()
-    }
-
-    static func updatePreviewSelectedWindowState() {
-        guard let rowInfo = previewSelectedWindowRowInfo else { return }
-        let isEnabled = !isPreviewSelectedWindowDisabled()
-        rowInfo.leftViews?.forEach { view in
-            if let textField = view as? NSTextField {
-                textField.textColor = isEnabled ? .textColor : .gray
-            }
-        }
-        rowInfo.rightViews?.forEach { view in
-            if let switchControl = view as? Switch {
-                switchControl.isEnabled = isEnabled
-            }
-        }
-    }
-
-    private static func isPreviewSelectedWindowDisabled() -> Bool {
-        return Preferences.onlyShowApplications()
     }
 
     private static func makeMultipleScreensView() -> NSView {
@@ -567,14 +553,18 @@ class AppearanceTab: NSObject {
     }
 
     @objc static func toggleCustomizeStyleButton() {
+        // Recreate the sheet so the next open rebuilds with current style preference baked in.
+        // (This is the "appearance style changed → reset the customize sheet" path.)
         customizeStyleSheet = CustomizeStyleSheet()
     }
 
     @objc static func showCustomizeStyleSheet() {
+        if customizeStyleSheet == nil { customizeStyleSheet = CustomizeStyleSheet() }
         SettingsWindow.shared.beginSheetWithSearchHighlight(customizeStyleSheet)
     }
 
     @objc static func showAnimationsSheet() {
+        if animationsSheet == nil { animationsSheet = AnimationsSheet() }
         SettingsWindow.shared.beginSheetWithSearchHighlight(animationsSheet)
     }
 }

@@ -3,7 +3,19 @@ import Carbon.HIToolbox.Events
 import ShortcutRecorder
 
 class CustomRecorderControlTestable {
+    /// A `holdShortcut`/`nextWindowShortcut` candidate id must resolve to an in-range shortcut index;
+    /// every other id (the static "when active" shortcuts, arrow, vim) is well-formed by definition.
+    /// This is the contract the recycled `ShortcutEditor` must uphold: the id handed to the conflict
+    /// check is the bound preference key, not a stale placeholder. The regression that hid the
+    /// conflict dialog was exactly a malformed id — the recorder's frozen `"nextWindowShortcut0"`,
+    /// whose `nameToIndex` is -1 — silently matching nothing and returning `.accepted`.
+    static func isWellFormedCandidateId(_ id: String) -> Bool {
+        guard id.hasPrefix("holdShortcut") || id.hasPrefix("nextWindowShortcut") else { return true }
+        return (0..<Preferences.shortcutCount).contains(Preferences.nameToIndex(id))
+    }
+
     static func isShortcutAcceptable(_ candidateId: String, _ candidateShortcut: Shortcut) -> ShortcutAcceptance {
+        assert(isWellFormedCandidateId(candidateId), "malformed candidateId '\(candidateId)' reached the conflict check — recycled editor id/identifier drift?")
         if let currentShortcutWithSameId = ControlsTab.shortcuts[candidateId]?.shortcut,
            candidateShortcut.carbonKeyCode == currentShortcutWithSameId.carbonKeyCode && candidateShortcut.carbonModifierFlags == currentShortcutWithSameId.carbonModifierFlags {
             return .accepted
@@ -15,7 +27,7 @@ class CustomRecorderControlTestable {
         let oldCombos = oldCombinationsExcludingTargetOfCandidate(candidateId)
         // TODO: a user can assign a shortcut that's both .conflictWithExistingShortcut and .reservedByMacos
         // It's a mess to deal with. Current implem may let them bypass isReservedByMacos. Would be nice to think about what UX to do here
-        if let alreadyAssigned = isAlreadyUsedByAnotherShortcut(newCombos, oldCombos) {
+        if let alreadyAssigned = isAlreadyUsedByAnotherShortcut(newCombos, oldCombos, currentCombinations()) {
             return .conflictWithExistingShortcut(shortcutAlreadyAssigned: alreadyAssigned)
         }
         if let shortcutUsingEscape = isReservedByMacos(newCombos) {
@@ -32,11 +44,16 @@ class CustomRecorderControlTestable {
                       && !(atShortcut.shortcut.keyCode == .none && atShortcut.shortcut.modifierFlags == []) else { continue }
             // candidate is holdShortcut
             if candidateId.starts(with: "holdShortcut") {
-                // combine with local shortcut
-                if (!atShortcut.id.starts(with: "holdShortcut") && !atShortcut.id.starts(with: "nextWindowShortcut"))
-                    // combine with nextWindowShortcut of same index
-                    || (atShortcut.id.starts(with: "nextWindowShortcut") && Preferences.nameToIndex(candidateId) == Preferences.nameToIndex(atShortcut.id)) {
+                // combine the candidate's (new) hold modifiers with a local shortcut, which is stored raw
+                if !atShortcut.id.starts(with: "holdShortcut") && !atShortcut.id.starts(with: "nextWindowShortcut") {
                     combos.append((atShortcut.id, Shortcut(code: atShortcut.shortcut.keyCode, modifierFlags: [candidateShortcut.modifierFlags, atShortcut.shortcut.modifierFlags], characters: nil, charactersIgnoringModifiers: nil)))
+                // combine with the nextWindowShortcut of the same index. That shortcut is stored COMBINED
+                // with the CURRENT (old) hold, so strip the old hold before applying the candidate's new
+                // hold — otherwise changing the hold (e.g. ⌘→⌥) leaks the old modifier (⌥⌘⇥ instead of
+                // ⌥⇥) and a real conflict is missed. (No-op when nextWindow is stored raw, e.g. in tests.)
+                } else if atShortcut.id.starts(with: "nextWindowShortcut") && Preferences.nameToIndex(candidateId) == Preferences.nameToIndex(atShortcut.id) {
+                    let oldHoldModifiers = ControlsTab.shortcuts[Preferences.indexToName("holdShortcut", Preferences.nameToIndex(candidateId))]?.shortcut.modifierFlags ?? []
+                    combos.append((atShortcut.id, Shortcut(code: atShortcut.shortcut.keyCode, modifierFlags: [candidateShortcut.modifierFlags, atShortcut.shortcut.modifierFlags.subtracting(oldHoldModifiers)], characters: nil, charactersIgnoringModifiers: nil)))
                 }
             // candidate is nextWindowShortcut
             } else if candidateId.starts(with: "nextWindowShortcut") {
@@ -55,11 +72,37 @@ class CustomRecorderControlTestable {
         return combos
     }
 
+    /// Whether `existingId`'s chords are already represented in `newCombinationsFromCandidate`,
+    /// so it must be left out of the "old" combos. For the candidate's same-index trigger pair:
+    /// the `nextWindowShortcut` always (its chord is what's being recomputed, whether the candidate
+    /// is the hold or the press), but the `holdShortcut` only when the candidate replaces it. A
+    /// press edit keeps its hold, and that hold still combines with the local shortcuts (arrows /
+    /// vim / statics) — excluding it meant e.g. press=→ with arrow-keys selection enabled was only
+    /// flagged when ANOTHER shortcut shared the same hold modifiers (the default double-⌥ holds
+    /// caught ⌥+→ by luck while ⌃+→ recorded with no conflict dialog).
+    static func isRecomputedInNewCombinations(_ candidateId: String, _ existingId: String) -> Bool {
+        guard (candidateId.starts(with: "holdShortcut") || candidateId.starts(with: "nextWindowShortcut"))
+                  && (existingId.starts(with: "holdShortcut") || existingId.starts(with: "nextWindowShortcut"))
+                  && Preferences.nameToIndex(candidateId) == Preferences.nameToIndex(existingId) else { return false }
+        return existingId.starts(with: "nextWindowShortcut") || candidateId.starts(with: "holdShortcut")
+    }
+
     static func oldCombinationsExcludingTargetOfCandidate(_ candidateId: String) -> [(String, Shortcut)] {
+        combinations { isRecomputedInNewCombinations(candidateId, $0) }
+    }
+
+    /// Every chord the saved configuration produces today, with no candidate edit applied. Used to
+    /// tell a collision the edit introduces from one that was already there.
+    static func currentCombinations() -> [(String, Shortcut)] {
+        combinations { _ in false }
+    }
+
+    /// hold × non-hold chords over the shortcut registry, skipping the ids `isExcluded` rejects.
+    private static func combinations(_ isExcluded: (String) -> Bool) -> [(String, Shortcut)] {
         var holds = [ATShortcut]()
         var nonHolds = [ATShortcut]()
         for atShortcut in ControlsTab.shortcuts.values {
-            guard !((candidateId.starts(with: "holdShortcut") || candidateId.starts(with: "nextWindowShortcut")) && (atShortcut.id.starts(with: "holdShortcut") || atShortcut.id.starts(with: "nextWindowShortcut")) && Preferences.nameToIndex(candidateId) == Preferences.nameToIndex(atShortcut.id) )
+            guard !isExcluded(atShortcut.id)
                       && !(atShortcut.shortcut.keyCode == .none && atShortcut.shortcut.modifierFlags == []) else { continue }
             if atShortcut.id.starts(with: "holdShortcut") {
                 holds.append(atShortcut)
@@ -88,30 +131,27 @@ class CustomRecorderControlTestable {
         return nil
     }
 
-    static func isAlreadyUsedByAnotherShortcut(_ newCombos: [(String, Shortcut)] , _ oldCombos: [(String, Shortcut)]) -> String? {
+    static func isAlreadyUsedByAnotherShortcut(_ newCombos: [(String, Shortcut)], _ oldCombos: [(String, Shortcut)], _ currentCombos: [(String, Shortcut)]) -> String? {
         for newCombo in newCombos {
-            for oldCombo in oldCombos {
-                guard !(newCombo.0 == oldCombo.0) else { continue }
-                if (newCombo.1.keyCode == oldCombo.1.keyCode && newCombo.1.modifierFlags == oldCombo.1.modifierFlags)
-                    // special case when 2 nextWindowShortcuts are modifiers-only (e.g. S1: alt + shift, S2: alt+command + shift)
-                    // they will conflict if they their holdShortcuts are included in the other's holdShortcuts
-                    || (newCombo.1.keyCode == .none && oldCombo.1.keyCode == .none && (newCombo.1.modifierFlags.isSuperset(of: oldCombo.1.modifierFlags) || oldCombo.1.modifierFlags.isSuperset(of: newCombo.1.modifierFlags))) {
-                    return oldCombo.0
-                }
+            for oldCombo in oldCombos where newCombo.0 != oldCombo.0 {
+                guard chordsCollide(newCombo.1, oldCombo.1) else { continue }
+                // The 2 already collided before the edit, so the edit doesn't introduce that collision.
+                // Reporting it blocks an unrelated change, naming a shortcut the user isn't editing and
+                // can only "fix" by sacrificing it (#5455). A saved configuration is never re-validated,
+                // so one written before a validation hole was plugged still carries such a pair.
+                guard !currentCombos.contains(where: { $0.0 == newCombo.0 && chordsCollide($0.1, oldCombo.1) }) else { continue }
+                return oldCombo.0
             }
         }
         return nil
     }
 
-    /// commandTab and commandKeyAboveTab are self-contained in the "nextWindowShortcut" shortcuts
-    /// but the keys of commandShiftTab can be spread between holdShortcut and a local shortcut
-    static func combinedModifiersMatch(_ modifiers1: UInt32, _ modifiers2: UInt32) -> Bool {
-        return (0..<Preferences.holdShortcut.count).contains {
-            if let holdShortcut = ControlsTab.shortcuts[Preferences.indexToName("holdShortcut", $0)] {
-                return (holdShortcut.shortcut.carbonModifierFlags | modifiers1) == (holdShortcut.shortcut.carbonModifierFlags | modifiers2)
-            }
-            return false
-        }
+    /// 2 chords can't coexist when they are the same key+modifiers, or when both are modifiers-only
+    /// and one's modifiers contain the other's (e.g. S1: ⌥+⇧, S2: ⌘⌥+⇧, where pressing ⇧ while
+    /// holding ⌘⌥ satisfies both).
+    static func chordsCollide(_ a: Shortcut, _ b: Shortcut) -> Bool {
+        (a.keyCode == b.keyCode && a.modifierFlags == b.modifierFlags)
+            || (a.keyCode == .none && b.keyCode == .none && (a.modifierFlags.isSuperset(of: b.modifierFlags) || b.modifierFlags.isSuperset(of: a.modifierFlags)))
     }
 }
 
@@ -158,8 +198,14 @@ enum ReservedMacosShortcut: CaseIterable {
 }
 
 extension Shortcut {
-    /// ShortcutRecorder doesn't provide a Shortcut.toString() that outputs the same format as Shortcut.init(keyEquivalent:)
-    /// This helper provides this, on a limited range of shortcuts, since it used only for testing
+    /// Inverse of `Shortcut.init(keyEquivalent:)`: turns a `Shortcut` back into the same compact
+    /// glyph form (e.g. `⌘⌥⇥`). ShortcutRecorder's built-in `readableStringRepresentation`
+    /// returns the long form ("Command-Option-Tab"); this property rewrites that into the
+    /// keyEquivalent glyphs.
+    ///
+    /// Used in production by `ControlsTab.shortcutSummary(_:)` to render the sidebar row's
+    /// "summary" string ("⌘⌥ + ⇥"); also handy in tests for asserting against a recorded
+    /// shortcut's glyph form.
     var keyEquivalent: String {
         get {
             let readableStringRepresentation = self.readableStringRepresentation(isASCII: true).lowercased()

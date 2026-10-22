@@ -1,15 +1,11 @@
 import Cocoa
 
 class AboutTab {
-    static func initTab() -> NSView {
-        makeContentView()
-    }
-
-    static func makeContentView(_ fitToContent: Bool = true, _ centerHero: Bool = false) -> NSView {
+    static func makeContentView(_ fitToContent: Bool = true, _ showFeedbackButton: Bool = true, _ centerHero: Bool = false) -> NSView {
         let appIcon = LightImageView()
         appIcon.translatesAutoresizingMaskIntoConstraints = false
         let appIconSize = NSSize(width: 128, height: 128)
-        appIcon.updateContents(.cgImage(App.appIcon(for: appIconSize)), appIconSize)
+        appIcon.updateContents(.cgImage(App.appIcon), appIconSize)
         appIcon.fit(128, 128)
         let appText = StackView([
             BoldLabel(App.name),
@@ -25,14 +21,41 @@ class AboutTab {
         appIcon.translatesAutoresizingMaskIntoConstraints = false
         appInfo.spacing = GridView.interPadding
         appInfo.alignment = .centerY
-        let grid = GridView([[appInfo]], 0)
+        let supportProject = makeSupportProjectButton()
+        let rows = [[appInfo], [supportProject]]
+        let grid = GridView(rows, 0)
         if centerHero {
             grid.cell(atColumnIndex: 0, rowIndex: 0).xPlacement = .center
         }
+        let supportProjectCell = grid.cell(atColumnIndex: 0, rowIndex: showFeedbackButton ? 2 : 1)
+        supportProjectCell.xPlacement = .center
         if fitToContent {
             grid.fit()
         }
         return grid
+    }
+
+    static func makeSupportProjectButton() -> NSButton {
+        let button = makeButtonWithIcon(NSLocalizedString("Support this project", comment: ""), App.supportProjectAction, "heart.fill", .red, App.self)
+        styleSupportProjectButton(button)
+        return button
+    }
+
+    private static func styleSupportProjectButton(_ button: NSButton) {
+        button.bezelStyle = .rounded
+        button.translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    private static func makeButtonWithIcon(_ title: String, _ selector: Selector, _ symbolName: String?, _ color: NSColor? = nil, _ target: AnyObject? = nil) -> NSButton {
+        let button = NSButton(title: title, target: target, action: selector)
+        if #available(macOS 26.0, *), let symbolName {
+            button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+            button.imagePosition = .imageLeading
+            if let color {
+                button.image = button.image?.withSymbolConfiguration(.init(paletteColors: [color]))
+            }
+        }
+        return button
     }
 }
 
@@ -41,14 +64,13 @@ class AboutWindow: NSPanel {
     static var shared: AboutWindow?
     private var usageTextView: NSTextView!
 
-    static var canBecomeKey_ = true
-    override var canBecomeKey: Bool { Self.canBecomeKey_ }
+    override var canBecomeKey: Bool { SecondaryWindows.canBecomeKey }
 
     convenience init() {
         self.init(contentRect: NSRect(x: 0, y: 0, width: 380, height: 450), styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         setupWindow()
         setupView()
-        setFrameAutosaveName("AboutWindow2")
+        setFrameAutosaveNameSafely("AboutWindow2")
         Self.shared = self
     }
 
@@ -58,11 +80,7 @@ class AboutWindow: NSPanel {
     }
 
     private func setupWindow() {
-        isReleasedWhenClosed = false
-        hidesOnDeactivate = false
-        title = String(format: NSLocalizedString("About %@", comment: ""), App.name)
-        titleVisibility = .hidden
-        titlebarAppearsTransparent = true
+        applySecondaryWindowChrome(String(format: NSLocalizedString("About %@", comment: ""), App.name))
     }
 
     private func setupView() {
@@ -80,9 +98,9 @@ class AboutWindow: NSPanel {
         stack.alignment = .leading
         stack.spacing = 30
         stack.translatesAutoresizingMaskIntoConstraints = false
-        let aboutView = AboutTab.makeContentView(false, true)
+        let aboutView = AboutTab.makeContentView(false, false, true)
         let columnWidth = frame.width - 2 * Self.contentPadding
-        usageTextView = Self.makeUsageTextView(columnWidth)
+        usageTextView = NSTextView.makeReadOnlyMarkdownView(columnWidth)
         let acknowledgmentsView = AcknowledgmentsTab.makeContentView(columnWidth: columnWidth, shouldFit: false, verticallyStacked: true)
         acknowledgmentsView.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(aboutView)
@@ -106,23 +124,11 @@ class AboutWindow: NSPanel {
         ])
     }
 
-    private static func makeUsageTextView(_ columnWidth: CGFloat) -> NSTextView {
-        let textView = NSTextView()
-        textView.textContainer!.widthTracksTextView = true
-        textView.translatesAutoresizingMaskIntoConstraints = false
-        textView.drawsBackground = false
-        textView.isSelectable = true
-        textView.isEditable = false
-        textView.enabledTextCheckingTypes = 0
-        textView.frame.size.width = columnWidth
-        return textView
-    }
-
     private func updateUsageStats() {
         let now = Date()
-        let weekCount = UsageStats.count(since: now.addingTimeInterval(-7 * 24 * 3600))
-        let monthCount = UsageStats.count(since: now.addingTimeInterval(-30 * 24 * 3600))
-        let yearCount = UsageStats.count(since: now.addingTimeInterval(-365 * 24 * 3600))
+        let weekCount = UsageStats.count("triggers", since: now.addingTimeInterval(-7 * 24 * 3600))
+        let monthCount = UsageStats.count("triggers", since: now.addingTimeInterval(-30 * 24 * 3600))
+        let yearCount = UsageStats.count("triggers", since: now.addingTimeInterval(-365 * 24 * 3600))
         let markdown = "## \(NSLocalizedString("Usage", comment: ""))\n\nYou have used AltTab:\n\u{2022} **\(weekCount)** times in the past week\n\u{2022} **\(monthCount)** times in the past month\n\u{2022} **\(yearCount)** times in the past year"
         usageTextView.textStorage!.setAttributedString(Markdown.toAttributedString(markdown))
         usageTextView.layoutManager!.ensureLayout(for: usageTextView.textContainer!)

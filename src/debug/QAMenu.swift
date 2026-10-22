@@ -4,13 +4,29 @@ import Cocoa
 final class QAMenu: NSPanel {
     static var shared: QAMenu?
     private let stack = NSStackView()
+    private let onboardingSectionContent = NSStackView()
+    private var onboardingDisclosure: NSButton!
+    private let corruptedSectionContent = NSStackView()
+    private var corruptedDisclosure: NSButton!
 
     private static let autosaveName = "QAMenu"
     private static let openSettingsOnLaunchKey = "debug.openSettingsOnLaunch"
+    private static let onboardingSectionExpandedKey = "debug.onboardingSectionExpanded"
+    private static let corruptedSectionExpandedKey = "debug.corruptedSectionExpanded"
+    private static let graphEnabledKey = "debug.graphEnabled"
     private static let sectionSpacing: CGFloat = 16
 
     static var openSettingsOnLaunch: Bool {
         UserDefaults.standard.bool(forKey: openSettingsOnLaunchKey)
+    }
+
+    /// Not shown in a lifecycle session, nor with `--qa-no-menu`: automated runs drive the real desktop with
+    /// synthetic clicks, and this panel floats over every app on every Space, where the clicks can land on it
+    /// instead.
+    static var suppressed: Bool { QaLifecycle.enabled || CommandLine.arguments.contains("--qa-no-menu") }
+
+    static var graphEnabled: Bool {
+        UserDefaults.standard.bool(forKey: graphEnabledKey)
     }
 
     static func toggleVisibility() {
@@ -46,10 +62,11 @@ final class QAMenu: NSPanel {
         ])
         contentView = container
         sizeToFitContent()
-        if !setFrameUsingName(Self.autosaveName) {
+        // setFrameAutosaveNameSafely drops a corrupt persisted frame (which would abort the app) and
+        // applies a valid one; it returns whether a valid saved frame existed, so center otherwise.
+        if !setFrameAutosaveNameSafely(Self.autosaveName) {
             center()
         }
-        setFrameAutosaveName(Self.autosaveName)
     }
 
     private func addBaseButtons() {
@@ -60,11 +77,7 @@ final class QAMenu: NSPanel {
             let index = (sender as! NSPopUpButton).indexOfSelectedItem
             UserDefaults.standard.set(String(index), forKey: "language")
             CachedUserDefaults.removeFromCache("language")
-            if Preferences.language == .systemDefault {
-                UserDefaults.standard.removeObject(forKey: "AppleLanguages")
-            } else {
-                UserDefaults.standard.set([Preferences.language.appleLanguageCode!], forKey: "AppleLanguages")
-            }
+            Preferences.language.applyToAppleLanguages()
             App.restart()
         }
         let settingsButton = NSButton(title: "Settings…", target: nil, action: nil)
@@ -73,6 +86,13 @@ final class QAMenu: NSPanel {
         openOnLaunchCheckbox.state = Self.openSettingsOnLaunch ? .on : .off
         openOnLaunchCheckbox.onAction = { sender in
             UserDefaults.standard.set((sender as! NSButton).state == .on, forKey: Self.openSettingsOnLaunchKey)
+        }
+        let graphCheckbox = NSButton(checkboxWithTitle: "Live queue graph", target: nil, action: nil)
+        graphCheckbox.state = Self.graphEnabled ? .on : .off
+        graphCheckbox.onAction = { sender in
+            let on = (sender as! NSButton).state == .on
+            UserDefaults.standard.set(on, forKey: Self.graphEnabledKey)
+            DebugMenu.setEnabled(on)
         }
         let quitButton = NSButton(title: "Quit", target: nil, action: nil)
         quitButton.onAction = { _ in App.shared.terminate(nil) }
@@ -84,9 +104,93 @@ final class QAMenu: NSPanel {
         topRow.addView(quitButton, in: .trailing)
         stack.addArrangedSubview(topRow)
         topRow.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -stack.edgeInsets.right).isActive = true
+        stack.addArrangedSubview(graphCheckbox)
         stack.addArrangedSubview(langDropdown)
+        addOnboardingButtons()
+        addCorruptedSettingsButtons()
     }
 
+    private func addCorruptedSettingsButtons() {
+        let isExpanded = UserDefaults.standard.object(forKey: Self.corruptedSectionExpandedKey) as? Bool ?? false
+        corruptedDisclosure = NSButton(title: "", target: nil, action: nil)
+        corruptedDisclosure.bezelStyle = .disclosure
+        corruptedDisclosure.setButtonType(.pushOnPushOff)
+        corruptedDisclosure.state = isExpanded ? .on : .off
+        corruptedDisclosure.onAction = { [weak self] _ in
+            guard let self else { return }
+            let expanded = self.corruptedDisclosure.state == .on
+            UserDefaults.standard.set(expanded, forKey: Self.corruptedSectionExpandedKey)
+            self.corruptedSectionContent.isHidden = !expanded
+            self.sizeToFitContent()
+        }
+        if let prior = stack.arrangedSubviews.last {
+            stack.setCustomSpacing(Self.sectionSpacing, after: prior)
+        }
+        let header = NSStackView(views: [corruptedDisclosure, sectionLabel("Corrupted settings file")])
+        header.orientation = .horizontal
+        header.spacing = 4
+        stack.addArrangedSubview(header)
+        stack.setCustomSpacing(Self.sectionSpacing, after: header)
+
+        corruptedSectionContent.orientation = .vertical
+        corruptedSectionContent.alignment = .leading
+        corruptedSectionContent.spacing = 8
+        corruptedSectionContent.isHidden = !isExpanded
+        stack.addArrangedSubview(corruptedSectionContent)
+
+        corruptedSectionContent.addArrangedSubview(sectionLabel("Show “can’t save settings” dialog:"))
+        let dialogRow = NSStackView(views: [
+            makeButton("Symlink") { PreferencesPersistenceCheck.debugShowDialog(symlinked: true) },
+            makeButton("Unwritable") { PreferencesPersistenceCheck.debugShowDialog(symlinked: false) },
+        ])
+        dialogRow.orientation = .horizontal
+        dialogRow.spacing = 4
+        corruptedSectionContent.addArrangedSubview(dialogRow)
+    }
+
+    /// Wipe every UserDefaults suite the app uses, so the next launch behaves exactly like a brand-new install.
+    private static func mockFreshInstall() {
+        UserDefaults.standard.removePersistentDomain(forName: App.bundleIdentifier)
+        UserDefaults.standard.removePersistentDomain(forName: "\(App.bundleIdentifier).usage")
+    }
+
+    private func addOnboardingButtons() {
+        let isExpanded = UserDefaults.standard.object(forKey: Self.onboardingSectionExpandedKey) as? Bool ?? false
+        onboardingDisclosure = NSButton(title: "", target: nil, action: nil)
+        onboardingDisclosure.bezelStyle = .disclosure
+        onboardingDisclosure.setButtonType(.pushOnPushOff)
+        onboardingDisclosure.state = isExpanded ? .on : .off
+        onboardingDisclosure.onAction = { [weak self] _ in
+            guard let self else { return }
+            let expanded = self.onboardingDisclosure.state == .on
+            UserDefaults.standard.set(expanded, forKey: Self.onboardingSectionExpandedKey)
+            self.onboardingSectionContent.isHidden = !expanded
+            self.sizeToFitContent()
+        }
+        if let prior = stack.arrangedSubviews.last {
+            stack.setCustomSpacing(Self.sectionSpacing, after: prior)
+        }
+        let header = NSStackView(views: [onboardingDisclosure, sectionLabel("Onboarding")])
+        header.orientation = .horizontal
+        header.spacing = 4
+        stack.addArrangedSubview(header)
+        stack.setCustomSpacing(Self.sectionSpacing, after: header)
+        onboardingSectionContent.orientation = .vertical
+        onboardingSectionContent.alignment = .leading
+        onboardingSectionContent.spacing = 8
+        onboardingSectionContent.isHidden = !isExpanded
+        stack.addArrangedSubview(onboardingSectionContent)
+        let searchHintButton = makeButton("Show search hint") { SearchDiscoveryHint.shared.showForQA() }
+        searchHintButton.toolTip = "Show once on the next Alt-Tab. Hold Alt for one second."
+        let row = NSStackView(views: [
+            makeButton("Onboarding") { _ = OnboardingPopover.show() },
+            searchHintButton,
+            makeButton("Mock fresh install") { Self.mockFreshInstall() },
+        ])
+        row.orientation = .horizontal
+        row.spacing = 4
+        onboardingSectionContent.addArrangedSubview(row)
+    }
 
     private func sectionLabel(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)

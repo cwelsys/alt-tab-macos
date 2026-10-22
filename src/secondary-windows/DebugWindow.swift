@@ -2,18 +2,19 @@ import Cocoa
 
 class DebugWindow: NSPanel {
     static var shared: DebugWindow?
-    static var canBecomeKey_ = true
-    override var canBecomeKey: Bool { Self.canBecomeKey_ }
+    override var canBecomeKey: Bool { SecondaryWindows.canBecomeKey }
     private var scrollView: NSScrollView!
     private var textView: NSTextView!
+    private var copyLogsButton: NSButton!
+    private var copyFeedbackTimer: Timer?
     private var filterControl: NSSegmentedControl!
     private var selectedMinLevel: LogLevel = .debug
     private var isAutoScrolling = true
     private var isPerformingAutoScroll = false
     private var entries = [(LogLevel, String)]()
     private var isListening = false
-    private var windowDiscriminatorCheckbox: NSButton!
-    private var filterWindowDiscriminator = false
+    private var windowAdmissionCheckbox: NSButton!
+    private var filterWindowAdmission = false
     private var inspectButton: NSButton!
     private var inspectColumns: NSStackView!
     private var inspectAppField: NSTextField!
@@ -33,14 +34,12 @@ class DebugWindow: NSPanel {
                   backing: .buffered, defer: false)
         setupWindow()
         setupView()
-        setFrameAutosaveName("DebugWindow")
+        setFrameAutosaveNameSafely("DebugWindow")
         Self.shared = self
     }
 
     private func setupWindow() {
-        title = NSLocalizedString("Debug tools", comment: "")
-        hidesOnDeactivate = false
-        isReleasedWhenClosed = false
+        applySecondaryWindowChrome(NSLocalizedString("Debug tools", comment: ""), hiddenTitlebar: false)
         minSize = NSSize(width: 400, height: 300)
     }
 
@@ -84,17 +83,16 @@ class DebugWindow: NSPanel {
         filterControl = NSSegmentedControl(labels: ["Debug", "Info", "Warning", "Error"],
                                            trackingMode: .selectOne, target: nil, action: nil)
         filterControl.translatesAutoresizingMaskIntoConstraints = false
-        LabelAndControl.applySystemSelectedSegmentStyle(filterControl)
         filterControl.selectedSegment = 0
         filterControl.onAction = { [weak self] _ in self?.filterChanged() }
         for i in 0..<Self.levels.count {
             filterControl.setImage(Self.colorDot(Self.colorForLevel(Self.levels[i])), forSegment: i)
             filterControl.setImageScaling(.scaleProportionallyDown, forSegment: i)
         }
-        windowDiscriminatorCheckbox = NSButton(checkboxWithTitle: "Accepted/Rejected windows", target: nil, action: nil)
-        windowDiscriminatorCheckbox.translatesAutoresizingMaskIntoConstraints = false
-        windowDiscriminatorCheckbox.onAction = { [weak self] _ in self?.windowDiscriminatorFilterChanged() }
-        let filterRow = NSStackView(views: [filterLabel, filterControl, windowDiscriminatorCheckbox])
+        windowAdmissionCheckbox = NSButton(checkboxWithTitle: "Accepted/Rejected windows", target: nil, action: nil)
+        windowAdmissionCheckbox.translatesAutoresizingMaskIntoConstraints = false
+        windowAdmissionCheckbox.onAction = { [weak self] _ in self?.windowAdmissionFilterChanged() }
+        let filterRow = NSStackView(views: [filterLabel, filterControl, windowAdmissionCheckbox])
         filterRow.translatesAutoresizingMaskIntoConstraints = false
         filterRow.orientation = .horizontal
         filterRow.spacing = 8
@@ -122,6 +120,15 @@ class DebugWindow: NSPanel {
         NotificationCenter.default.addObserver(self, selector: #selector(scrollViewDidScroll),
                                                name: NSView.boundsDidChangeNotification,
                                                object: scrollView.contentView)
+        // Copy-all-logs button, floating over the top-right corner of the log view
+        copyLogsButton = NSButton(title: "Copy all", target: nil, action: nil)
+        copyLogsButton.translatesAutoresizingMaskIntoConstraints = false
+        copyLogsButton.bezelStyle = .rounded
+        copyLogsButton.controlSize = .small
+        copyLogsButton.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        copyLogsButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        copyLogsButton.imagePosition = .imageLeading
+        copyLogsButton.onAction = { [weak self] _ in self?.copyAllLogs() }
         // Inspect group box
         let inspectBox = NSBox()
         inspectBox.translatesAutoresizingMaskIntoConstraints = false
@@ -144,6 +151,8 @@ class DebugWindow: NSPanel {
         logBox.contentView = NSView()
         logBox.contentView!.addSubview(filterRow)
         logBox.contentView!.addSubview(scrollView)
+        // added after scrollView so it floats on top, in the upper-right corner of the logs
+        logBox.contentView!.addSubview(copyLogsButton)
         NSLayoutConstraint.activate([
             filterRow.topAnchor.constraint(equalTo: filterRow.superview!.topAnchor, constant: 8),
             filterRow.leadingAnchor.constraint(equalTo: logBox.contentView!.leadingAnchor, constant: 4),
@@ -151,6 +160,8 @@ class DebugWindow: NSPanel {
             scrollView.leadingAnchor.constraint(equalTo: logBox.contentView!.leadingAnchor, constant: 4),
             scrollView.trailingAnchor.constraint(equalTo: logBox.contentView!.trailingAnchor, constant: -4),
             scrollView.bottomAnchor.constraint(equalTo: logBox.contentView!.bottomAnchor, constant: -4),
+            copyLogsButton.topAnchor.constraint(equalTo: scrollView.topAnchor, constant: 6),
+            copyLogsButton.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor, constant: -6),
         ])
         // Main container
         let container = NSView()
@@ -175,7 +186,11 @@ class DebugWindow: NSPanel {
         Logger.setTap { [weak self] level, message in
             DispatchQueue.main.async { self?.appendEntry(level, message) }
         }
-        // For the debug window we want to receive everything regardless of CLI log level.
+        // For the debug window we want to receive everything regardless of CLI log level. This is now the
+        // whole story: tab-detection decisions used to sit on a separate `--tab-diag` channel that had to be
+        // force-enabled here too, because `open --args` drops arguments when AltTab is already running, so
+        // the forced `.debug` made a capture look complete while the tab decisions were silently missing
+        // (#5785). One channel, one switch.
         Logger.minLevel = .debug
         isListening = true
     }
@@ -192,14 +207,14 @@ class DebugWindow: NSPanel {
         rebuildText()
     }
 
-    private func windowDiscriminatorFilterChanged() {
-        filterWindowDiscriminator = windowDiscriminatorCheckbox.state == .on
+    private func windowAdmissionFilterChanged() {
+        filterWindowAdmission = windowAdmissionCheckbox.state == .on
         rebuildText()
     }
 
     private func shouldShowEntry(_ level: LogLevel, _ message: String) -> Bool {
         level.rawValue >= selectedMinLevel.rawValue &&
-            (!filterWindowDiscriminator || message.contains("WindowDiscriminator.swift"))
+            (!filterWindowAdmission || message.contains("surface accepted") || message.contains("surface not admitted"))
     }
 
     private func attributedLine(_ text: String, _ level: LogLevel) -> NSAttributedString {
@@ -235,6 +250,22 @@ class DebugWindow: NSPanel {
         }
     }
 
+    private func copyAllLogs() {
+        // copy the full unfiltered buffer, so a shared log isn't missing lines hidden by the level filter
+        let text = entries.map { $0.1 }.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        // brief "Copied!" confirmation, like the copy buttons on code blocks
+        copyLogsButton.title = "Copied!"
+        copyLogsButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)
+        copyFeedbackTimer?.invalidate()
+        copyFeedbackTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.copyLogsButton.title = "Copy all"
+            self.copyLogsButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        }
+    }
+
     private func scrollToBottom() {
         textView.layoutManager?.ensureLayout(for: textView.textContainer!)
         guard let documentView = scrollView.documentView else { return }
@@ -246,6 +277,7 @@ class DebugWindow: NSPanel {
         isPerformingAutoScroll = false
     }
 
+    // periphery:ignore:parameters notification - NotificationCenter selector signature
     @objc private func scrollViewDidScroll(_ notification: Notification) {
         guard !isPerformingAutoScroll,
               let documentView = scrollView.documentView else { return }
@@ -264,13 +296,17 @@ class DebugWindow: NSPanel {
         stopInspecting()
         stopListening()
         clearInspectData()
+        copyFeedbackTimer?.invalidate()
+        copyFeedbackTimer = nil
+        copyLogsButton.title = "Copy all"
+        copyLogsButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
         entries.removeAll()
         textView.textStorage?.setAttributedString(NSAttributedString())
         selectedMinLevel = .debug
         filterControl.selectedSegment = 0
         isAutoScrolling = true
-        filterWindowDiscriminator = false
-        windowDiscriminatorCheckbox.state = .off
+        filterWindowAdmission = false
+        windowAdmissionCheckbox.state = .off
         hideAppIfLastWindowIsClosed()
         super.close()
     }
@@ -307,9 +343,15 @@ class DebugWindow: NSPanel {
         guard let mainScreen = NSScreen.screens.first else { return }
         let cgMousePoint = CGPoint(x: mouseLocation.x, y: mainScreen.frame.height - mouseLocation.y)
         let myWid = CGWindowID(windowNumber)
+        let dockPid = Applications.list.first { $0.bundleIdentifier == "com.apple.dock" }?.pid
         guard let found = CGWindow.windows(.optionOnScreenOnly).first(where: { win in
             guard let wid = win.id(), wid != myWid,
                   let bounds = win.bounds() else { return false }
+            if let dockPid, let ownerPid = win.ownerPID() {
+                guard ownerPid != dockPid else {
+                    return false
+                }
+            }
             return CGRect(x: bounds.origin.x, y: bounds.origin.y, width: bounds.width, height: bounds.height)
                 .contains(cgMousePoint)
         }) else {

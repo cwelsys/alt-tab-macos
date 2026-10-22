@@ -35,6 +35,34 @@ func makeSidebarEditorContainer(sidebar: NSView, editor: NSView, minHeight: CGFl
     return container
 }
 
+/// Scrolling moves rows under a stationary cursor, and `NSTrackingArea` doesn't fire for that, so the
+/// hovered row has to be recomputed on every bounds change. Pass the token from the previous call:
+/// the list is rebuilt on tab rebuilds, and the old observer would otherwise watch a dead scroll view.
+func observeSidebarListScroll(_ scrollView: NSScrollView, replacing previous: NSObjectProtocol?,
+                              _ onScroll: @escaping () -> Void) -> NSObjectProtocol {
+    if let previous {
+        NotificationCenter.default.removeObserver(previous)
+    }
+    return NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
+        object: scrollView.contentView, queue: .main) { _ in onScroll() }
+}
+
+/// The `SidebarListRow` under the cursor, or nil when the cursor is outside the list. Hit-testing
+/// rather than tracking areas, so it stays right while the list scrolls under a still cursor.
+func sidebarListRowAtCursor(_ scrollView: NSScrollView) -> SidebarListRow? {
+    guard let window = scrollView.window else { return nil }
+    let cursorInScrollView = scrollView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+    guard scrollView.bounds.contains(cursorInScrollView) else { return nil }
+    guard let documentView = scrollView.documentView else { return nil }
+    let cursorInDocumentView = documentView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+    var current = documentView.hitTest(cursorInDocumentView)
+    while let candidate = current {
+        if let row = candidate as? SidebarListRow { return row }
+        current = candidate.superview
+    }
+    return nil
+}
+
 class SidebarListContainer: NSView {
     enum ArrowDirection { case up, down }
 
@@ -46,10 +74,18 @@ class SidebarListContainer: NSView {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.cornerRadius = TableGroupView.cornerRadius
-        layer?.borderWidth = TableGroupView.borderWidth
+        // The layer only clips the content to the card's rounded shape; the native card draws the background.
+        layer?.cornerRadius = TableGroupView.cardCornerRadius
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        refreshColors()
+        let card = TableGroupView.makeCard()
+        addSubview(card)
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(equalTo: topAnchor),
+            card.leadingAnchor.constraint(equalTo: leadingAnchor),
+            card.trailingAnchor.constraint(equalTo: trailingAnchor),
+            card.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
     }
 
     required init?(coder: NSCoder) {
@@ -68,16 +104,6 @@ class SidebarListContainer: NSView {
         case 125: onArrowKey(.down)
         default: super.keyDown(with: event)
         }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        refreshColors()
-    }
-
-    private func refreshColors() {
-        layer?.backgroundColor = NSColor.tableBackgroundColor.cgColor
-        layer?.borderColor = NSColor.tableBorderColor.cgColor
     }
 }
 
@@ -159,14 +185,7 @@ class SidebarListRow: ClickHoverStackView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        windowObservers.forEach { NotificationCenter.default.removeObserver($0) }
-        windowObservers.removeAll()
-        guard let window else { return }
-        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
-            windowObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                self?.updateStyle()
-            })
-        }
+        windowObservers = observeWindowKeyChanges(replacing: windowObservers) { [weak self] in self?.updateStyle() }
         updateStyle()
     }
 
@@ -178,6 +197,25 @@ class SidebarListRow: ClickHoverStackView {
         titleLabel.stringValue = title
         summaryLabel.stringValue = summary
         toolTip = summary.isEmpty ? title : "\(title)\n\(summary)"
+    }
+
+    /// Register the row's current title + summary text into the active `SettingsSearchIndex.Builder`
+    /// (if any), along with highlight targets for both labels. Call this *after* `setContent` so the
+    /// indexed strings match what the user sees. A no-op outside an `indexed { ... }` scope.
+    ///
+    /// Sidebar rows are rebuilt *after* the section's build-time `indexed` scope (ControlsTab's
+    /// `refreshShortcutRows`), so they can't register themselves at creation — there's no active
+    /// builder. Instead the owning tab re-publishes all its rows through
+    /// `SettingsWindow.refreshSectionSearchContent`, which re-opens an `indexed { ... }` scope and
+    /// calls this on each current row (at build time and after every rebuild). The build-time walk
+    /// deliberately skips `SidebarListRow`s so those rows live solely in the section's replaceable
+    /// dynamic content — no stale targets for since-removed rows. Targets read the labels'
+    /// `stringValue` live, so in-place content edits don't need re-registration.
+    func registerSearchContent() {
+        SettingsSearchIndex.registerString(titleLabel.stringValue)
+        SettingsSearchIndex.registerString(summaryLabel.stringValue)
+        SettingsSearchIndex.registerTarget(SettingsSearchHighlight.highlightTarget(titleLabel))
+        SettingsSearchIndex.registerTarget(SettingsSearchHighlight.highlightTarget(summaryLabel))
     }
 
     /// Updates only the summary line, leaving title/icon untouched. Use when the underlying
@@ -221,7 +259,6 @@ class SidebarListRow: ClickHoverStackView {
         updateStyle()
     }
 
-
     private var isWindowKey: Bool { window?.isKeyWindow ?? false }
 
     private enum LabelRole { case title, summary, chevron }
@@ -247,16 +284,12 @@ class SidebarListRow: ClickHoverStackView {
     private func updateStyle() {
         let isKey = isWindowKey
         let selectedBackground: NSColor
-        if #available(macOS 10.14, *) {
-            // `controlAccentColor` matches the blue NSSegmentedControl uses for its selected
-            // segment, so the shortcut sidebar selection visually lines up with the
-            // Filtering / Appearance tabs and the segmented buttons above.
-            // `unemphasizedSelectedContentBackgroundColor` is what AppKit table cells fall back
-            // to when the window isn't key.
-            selectedBackground = isKey ? .controlAccentColor : .unemphasizedSelectedContentBackgroundColor
-        } else {
-            selectedBackground = isKey ? .systemAccentColor : .lightGray
-        }
+        // `controlAccentColor` matches the blue NSSegmentedControl uses for its selected
+        // segment, so the shortcut sidebar selection visually lines up with the
+        // Filtering / Appearance tabs and the segmented buttons above.
+        // `unemphasizedSelectedContentBackgroundColor` is what AppKit table cells fall back
+        // to when the window isn't key.
+        selectedBackground = isKey ? .controlAccentColor : .unemphasizedSelectedContentBackgroundColor
         let backgroundColor: NSColor
         if isSelectedRow {
             backgroundColor = selectedBackground
@@ -266,10 +299,7 @@ class SidebarListRow: ClickHoverStackView {
             backgroundColor = .clear
         }
         titleLabel.font = NSFont.systemFont(ofSize: 13, weight: isSelectedRow ? .semibold : .regular)
-        let previousAppearance = NSAppearance.current
-        NSAppearance.current = effectiveAppearance
-        layer?.backgroundColor = backgroundColor.cgColor
-        NSAppearance.current = previousAppearance
+        withDrawingAppearance { layer?.backgroundColor = backgroundColor.cgColor }
         titleLabel.needsDisplay = true
         summaryLabel.needsDisplay = true
         chevronLabel.needsDisplay = true

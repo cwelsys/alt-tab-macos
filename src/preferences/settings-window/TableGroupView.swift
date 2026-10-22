@@ -34,63 +34,47 @@ class TableGroupSetView: NSStackView {
         var continuousTableGroups = [NSView]()
         var continuousOthers = [NSView]()
         var lastViewWasTableGroup = false
+        // Consecutive views of the same kind share one wrapping stack. Each of these closes the run it
+        // owns and is a no-op on an empty run, so they can be called at every boundary unconditionally.
+        func flushTableGroups() {
+            addContinuousTableGroupsToSetViews(&continuousTableGroups,
+                                               views: &verticalViews,
+                                               tableGroupSpacing: tableGroupSpacing,
+                                               titleTableGroupSpacing: titleTableGroupSpacing,
+                                               horizontalPadding: padding,
+                                               topPadding: resolvedTopPadding)
+        }
+        func flushOthers() {
+            addContinuousOthersToSetViews(&continuousOthers,
+                                          views: &verticalViews,
+                                          othersSpacing: othersSpacing,
+                                          horizontalPadding: padding,
+                                          topPadding: resolvedTopPadding,
+                                          alignment: othersAlignment)
+        }
+        func addTools(_ views: [NSView]) {
+            addToolsViewToSetViews(views, views: &verticalViews, horizontalPadding: padding, topPadding: resolvedTopPadding, alignment: toolsAlignment)
+        }
         for view in originalViews {
             if view is TableGroupView {
-                if !lastViewWasTableGroup {
-                    // Only reset other views if we are switching from non-TableGroupView to TableGroupView
-                    addContinuousOthersToSetViews(&continuousOthers,
-                                                  views: &verticalViews,
-                                                  othersSpacing: othersSpacing,
-                                                  horizontalPadding: padding,
-                                                  topPadding: resolvedTopPadding,
-                                                  alignment: othersAlignment)
-                }
+                if !lastViewWasTableGroup { flushOthers() }
                 continuousTableGroups.append(view)
                 lastViewWasTableGroup = true
             } else if view is IllustratedImageThemeView {
                 lastViewWasTableGroup = false
-                addContinuousTableGroupsToSetViews(&continuousTableGroups,
-                                                   views: &verticalViews,
-                                                   tableGroupSpacing: tableGroupSpacing,
-                                                   titleTableGroupSpacing: titleTableGroupSpacing,
-                                                   horizontalPadding: padding,
-                                                   topPadding: resolvedTopPadding)
-                addContinuousOthersToSetViews(&continuousOthers,
-                                              views: &verticalViews,
-                                              othersSpacing: othersSpacing,
-                                              horizontalPadding: padding,
-                                              topPadding: resolvedTopPadding,
-                                              alignment: othersAlignment)
-                addToolsViewToSetViews([view], views: &verticalViews, horizontalPadding: padding, topPadding: resolvedTopPadding, alignment: toolsAlignment)
+                flushTableGroups()
+                flushOthers()
+                addTools([view])
             } else {
-                if lastViewWasTableGroup {
-                    // Only reset table group views if we are switching from TableGroupView to non-TableGroupView
-                    addContinuousTableGroupsToSetViews(&continuousTableGroups,
-                                                       views: &verticalViews,
-                                                       tableGroupSpacing: tableGroupSpacing,
-                                                       titleTableGroupSpacing: titleTableGroupSpacing,
-                                                       horizontalPadding: padding,
-                                                       topPadding: resolvedTopPadding)
-                }
+                if lastViewWasTableGroup { flushTableGroups() }
                 continuousOthers.append(view)
                 lastViewWasTableGroup = false
             }
         }
-        // Ensure any remaining views are added
-        addContinuousTableGroupsToSetViews(&continuousTableGroups,
-                                           views: &verticalViews,
-                                           tableGroupSpacing: tableGroupSpacing,
-                                           titleTableGroupSpacing: titleTableGroupSpacing,
-                                           horizontalPadding: padding,
-                                           topPadding: resolvedTopPadding)
-        addContinuousOthersToSetViews(&continuousOthers,
-                                      views: &verticalViews,
-                                      othersSpacing: othersSpacing,
-                                      horizontalPadding: padding,
-                                      topPadding: resolvedTopPadding,
-                                      alignment: othersAlignment)
+        flushTableGroups()
+        flushOthers()
         if let toolsViews {
-            addToolsViewToSetViews(toolsViews, views: &verticalViews, horizontalPadding: padding, topPadding: resolvedTopPadding, alignment: toolsAlignment)
+            addTools(toolsViews)
         }
         if let lastStackView = verticalViews.last {
             lastStackView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -resolvedBottomPadding).isActive = true
@@ -188,6 +172,23 @@ class TableGroupView: ClickHoverStackView {
     static let rowIntraSpacing = CGFloat(5)
     static let cornerRadius = CGFloat(5)
     static let borderWidth = CGFloat(1)
+    /// Corner of the native `.primary` NSBox card, so row hovers and masked containers clip to it.
+    /// Measured on macOS 27 (12pt continuous, like System Settings); older releases draw a tighter group box.
+    static let cardCornerRadius: CGFloat = {
+        if #available(macOS 26.0, *) { return 12 }
+        return cornerRadius
+    }()
+
+    /// The native group box AppKit draws behind System Settings-style forms. It adapts to Dark/Light
+    /// and to the OS release on its own.
+    static func makeCard() -> NSBox {
+        let card = NSBox()
+        card.boxType = .primary
+        card.titlePosition = .noTitle
+        card.contentViewMargins = .zero
+        card.translatesAutoresizingMaskIntoConstraints = false
+        return card
+    }
 
     var title: String?
     var subTitle: String?
@@ -219,7 +220,6 @@ class TableGroupView: ClickHoverStackView {
         var nextSeparator: NSView?
 
         var leftViews: [NSView]?
-        var rightViews: [NSView]?
 
         init(view: NSView, previousSeparator: NSView? = nil, nextSeparator: NSView? = nil) {
             self.view = view
@@ -240,22 +240,6 @@ class TableGroupView: ClickHoverStackView {
         fatalError("Class only supports programmatic initialization")
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        // Reset table colors
-        tableStackViews.forEach { table in
-            table.layer?.backgroundColor = NSColor.tableBackgroundColor.cgColor
-            table.layer?.borderColor = NSColor.tableBorderColor.cgColor
-        }
-        rowInfoTables.forEach { table in
-            table.forEach { row in
-                row.view.layer?.backgroundColor = NSColor.tableBackgroundColor.cgColor
-                row.previousSeparator?.layer?.backgroundColor = NSColor.tableSeparatorColor.cgColor
-                row.nextSeparator?.layer?.backgroundColor = NSColor.tableSeparatorColor.cgColor
-            }
-        }
-    }
-
     private func setupView(hasHeader: Bool) {
         orientation = .vertical
         spacing = TableGroupView.spacing
@@ -266,7 +250,7 @@ class TableGroupView: ClickHoverStackView {
         if hasHeader {
             setupHeaderView()
         }
-        setupTableView()
+        addNewTable()
     }
 
     private func setupTitleView() {
@@ -327,30 +311,33 @@ class TableGroupView: ClickHoverStackView {
         headerStackView.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
     }
 
-    private func setupTableView() {
-        addNewTable()
-    }
-
-    func addHeader(views: [NSView]) {
-        headerStackView.setViews(views, in: .leading)
-    }
-
     @discardableResult
     func addNewTable() -> NSStackView {
         let tableStackView = NSStackView()
         tableStackView.orientation = .vertical
         tableStackView.spacing = 0
-        tableStackView.wantsLayer = true
-        tableStackView.layer!.backgroundColor = NSColor.tableBackgroundColor.cgColor
-        tableStackView.layer!.cornerRadius = TableGroupView.cornerRadius
-        tableStackView.layer!.borderColor = NSColor.tableBorderColor.cgColor
-        tableStackView.layer!.borderWidth = TableGroupView.borderWidth
-        addArrangedSubview(tableStackView)
+        tableStackView.translatesAutoresizingMaskIntoConstraints = false
+        // The card is a background sibling (not the rows' container) so the rows stack keeps driving its size.
+        let card = TableGroupView.makeCard()
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(card)
+        container.addSubview(tableStackView)
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(equalTo: container.topAnchor),
+            card.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            card.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            card.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            tableStackView.topAnchor.constraint(equalTo: container.topAnchor),
+            tableStackView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            tableStackView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            tableStackView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+        addArrangedSubview(container)
         tableStackViews.append(tableStackView)
         rowInfoTables.append([RowInfo]())
-        tableStackView.translatesAutoresizingMaskIntoConstraints = false
-        tableStackView.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
-        tableStackView.leadingAnchor.constraint(equalTo: leadingAnchor).isActive = true
+        container.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
+        container.leadingAnchor.constraint(equalTo: leadingAnchor).isActive = true
         return tableStackView
     }
 
@@ -370,7 +357,7 @@ class TableGroupView: ClickHoverStackView {
     }
 
     @discardableResult
-    func addRow(tableIndex: Int = -1, leftText: String? = nil, rightViews: [NSView]? = nil, subText: String? = nil,
+    func addRow(leftText: String? = nil, rightViews: [NSView]? = nil, subText: String? = nil,
                 isAddSeparator: Bool = true,
                 onClick: EventClosure? = nil,
                 onMouseEntered: EventClosure? = nil,
@@ -387,9 +374,7 @@ class TableGroupView: ClickHoverStackView {
         }
         let rowInfo = RowInfo(view: rowView)
         rowInfo.leftViews = leftViews
-        rowInfo.rightViews = rightViews
-        let tableStackView = tableIndex == -1 ? tableStackViews[tableStackViews.count - 1] : tableStackViews[tableIndex]
-        finalizeRow(tableStackView: tableStackView, rowInfo: rowInfo, rowView: rowView, isAddSeparator: isAddSeparator,
+        finalizeRow(rowInfo: rowInfo, rowView: rowView, isAddSeparator: isAddSeparator,
             onClick: onClick, onMouseEntered: onMouseEntered, onMouseExited: onMouseExited)
         rowInfoTables[rowInfoTables.count - 1].append(rowInfo)
         updateRowCornerRadius()
@@ -397,7 +382,7 @@ class TableGroupView: ClickHoverStackView {
     }
 
     @discardableResult
-    func addRow(tableIndex: Int = -1, leftViews: [NSView]? = nil, rightViews: [NSView]? = nil, secondaryViews: [NSView]? = nil,
+    func addRow(leftViews: [NSView]? = nil, rightViews: [NSView]? = nil, secondaryViews: [NSView]? = nil,
                 isAddSeparator: Bool = true,
                 secondaryViewsOrientation: NSUserInterfaceLayoutOrientation = .horizontal,
                 secondaryViewsAlignment: NSLayoutConstraint.Attribute = .leading,
@@ -415,18 +400,17 @@ class TableGroupView: ClickHoverStackView {
         }
         let rowInfo = RowInfo(view: rowView)
         rowInfo.leftViews = leftViews
-        rowInfo.rightViews = rightViews
-        let tableStackView = tableIndex == -1 ? tableStackViews[tableStackViews.count - 1] : tableStackViews[tableIndex]
-        finalizeRow(tableStackView: tableStackView, rowInfo: rowInfo, rowView: rowView, isAddSeparator: isAddSeparator,
+        finalizeRow(rowInfo: rowInfo, rowView: rowView, isAddSeparator: isAddSeparator,
             onClick: onClick, onMouseEntered: onMouseEntered, onMouseExited: onMouseExited)
         rowInfoTables[rowInfoTables.count - 1].append(rowInfo)
         updateRowCornerRadius()
         return rowInfo
     }
 
-    private func finalizeRow(tableStackView: NSStackView, rowInfo: RowInfo, rowView: ClickHoverStackView, isAddSeparator: Bool,
+    /// Rows always go to the table opened last: `addNewTable` is what starts a new one.
+    private func finalizeRow(rowInfo: RowInfo, rowView: ClickHoverStackView, isAddSeparator: Bool,
                              onClick: EventClosure?, onMouseEntered: EventClosure?, onMouseExited: EventClosure?) {
-        rowInfo.previousSeparator = addSeparatorIfNeeded(tableStackView: tableStackView, isAddSeparator: isAddSeparator)
+        rowInfo.previousSeparator = addSeparatorIfNeeded(isAddSeparator: isAddSeparator)
         tableStackViews.last?.addArrangedSubview(rowView)
         setRowViewEvents(rowView, onClick: onClick, onMouseEntered: onMouseEntered, onMouseExited: onMouseExited)
     }
@@ -437,24 +421,44 @@ class TableGroupView: ClickHoverStackView {
         rowView.alignment = .leading
         rowView.spacing = TableGroupView.rowIntraSpacing
         rowView.wantsLayer = true
+        // The hover highlight is an NSBox with a dynamic fillColor, so AppKit re-resolves its color
+        // per appearance on its own; we only toggle its visibility on enter/exit. The row layer
+        // clips it to the table's rounded corners (see updateRowCornerRadius).
+        rowView.layer?.masksToBounds = true
+        rowView.layer?.cornerCurve = .continuous
+        let hover = NSBox()
+        hover.boxType = .custom
+        hover.titlePosition = .noTitle
+        hover.borderWidth = 0
+        hover.fillColor = .tableHoverColor
+        hover.contentViewMargins = .zero
+        hover.isHidden = true
+        hover.translatesAutoresizingMaskIntoConstraints = false
+        rowView.addSubview(hover, positioned: .below, relativeTo: nil)
+        NSLayoutConstraint.activate([
+            hover.topAnchor.constraint(equalTo: rowView.topAnchor),
+            hover.bottomAnchor.constraint(equalTo: rowView.bottomAnchor),
+            hover.leadingAnchor.constraint(equalTo: rowView.leadingAnchor),
+            hover.trailingAnchor.constraint(equalTo: rowView.trailingAnchor),
+        ])
+        rowView.hoverBackground = hover
         return rowView
     }
 
-    static func makeText(_ leftText: String?, bold: Bool = false) -> NSTextField {
-        let leftLabel = NSTextField(labelWithString: leftText ?? "")
+    static func makeText(_ leftText: String?, bold: Bool = false) -> LightLabel {
+        // Use `LightLabel` (custom NSView + `NSAttributedString.draw`) instead of `NSTextField`.
+        // For static row titles, NSTextField pays a per-redraw cost on every key-state cascade
+        // (NSCell setup, TextKit2 layout, the Tahoe SwiftUI-text bridge) that LightLabel avoids.
+        // Same visible behavior; substantially cheaper at scale (hundreds of labels per window).
+        let leftLabel = LightLabel(leftText ?? "")
         if bold {
             leftLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         }
         leftLabel.alignment = .left
-        // Truncate (with ellipsis) instead of wrap. The row is laid out with a fixed
-        // `mainRow.fittingSize.height` from `setMainRow`, so a wrapped second line would have
-        // nowhere to render and visually clip. `allowsExpansionToolTips` is the AppKit-native
-        // "show the full text in a popup on hover when truncated" affordance — no need for us
-        // to set a manual `toolTip`, AppKit only shows it when the label actually overflows.
         leftLabel.lineBreakMode = .byTruncatingTail
         leftLabel.maximumNumberOfLines = 1
-        leftLabel.cell?.usesSingleLineMode = true
-        leftLabel.allowsExpansionToolTips = true
+        SettingsSearchIndex.registerString(leftText)
+        SettingsSearchIndex.registerTarget(SettingsSearchHighlight.highlightTarget(leftLabel))
         return leftLabel
     }
 
@@ -465,7 +469,9 @@ class TableGroupView: ClickHoverStackView {
         let spacer = NSView() // Spacer to fill the middle space
         let leftStackView = NSStackView()
         leftStackView.orientation = .horizontal
-        leftStackView.alignment = .leading
+        // Centered, not left to chance: the stack can come out as tall as the row's controls, and then a label
+        // with no vertical alignment sat at its top, a few points above the control beside it.
+        leftStackView.alignment = .centerY
         leftStackView.spacing = TableGroupView.spacing
         if let leftViews {
             leftStackView.setViews(leftViews, in: .leading)
@@ -543,13 +549,24 @@ class TableGroupView: ClickHoverStackView {
         }
     }
 
-    private func addSeparatorIfNeeded(tableStackView: NSStackView, isAddSeparator: Bool = true) -> NSView? {
+    private func addSeparatorIfNeeded(isAddSeparator: Bool = true) -> NSView? {
         guard !rowInfoTables[rowInfoTables.count - 1].isEmpty else { return nil }
-        guard isAddSeparator else { return nil }
+        guard isAddSeparator, let tableStackView = tableStackViews.last else { return nil }
+        let line = NSBox()
+        line.boxType = .separator
+        line.translatesAutoresizingMaskIntoConstraints = false
+        // System Settings draws its row separators at half the strength of the stock separator. The fade
+        // goes on a wrapper: an NSBox given an alphaValue below 1 before it's laid out never draws its line.
         let separator = NSView()
+        separator.alphaValue = 0.5
         separator.translatesAutoresizingMaskIntoConstraints = false
-        separator.wantsLayer = true
-        separator.layer?.backgroundColor = NSColor.tableSeparatorColor.cgColor
+        separator.addSubview(line)
+        NSLayoutConstraint.activate([
+            line.topAnchor.constraint(equalTo: separator.topAnchor),
+            line.bottomAnchor.constraint(equalTo: separator.bottomAnchor),
+            line.leadingAnchor.constraint(equalTo: separator.leadingAnchor),
+            line.trailingAnchor.constraint(equalTo: separator.trailingAnchor),
+        ])
         tableStackView.addArrangedSubview(separator)
         separator.heightAnchor.constraint(equalToConstant: TableGroupView.borderWidth).isActive = true
         separator.centerXAnchor.constraint(equalTo: tableStackView.centerXAnchor).isActive = true
@@ -590,13 +607,13 @@ class TableGroupView: ClickHoverStackView {
     }
 
     private func addMouseEnteredEffects(_ rowInfo: RowInfo) {
-        rowInfo.view.layer?.backgroundColor = NSColor.tableHoverColor.cgColor
+        (rowInfo.view as? ClickHoverStackView)?.hoverBackground?.isHidden = false
         adjustSeparatorWidth(separator: rowInfo.previousSeparator, isMouseInside: true)
         adjustSeparatorWidth(separator: rowInfo.nextSeparator, isMouseInside: true)
     }
 
     private func addMouseExitedEffects(_ rowInfo: RowInfo) {
-        rowInfo.view.layer?.backgroundColor = NSColor.clear.cgColor
+        (rowInfo.view as? ClickHoverStackView)?.hoverBackground?.isHidden = true
         adjustSeparatorWidth(separator: rowInfo.previousSeparator, isMouseInside: false)
         adjustSeparatorWidth(separator: rowInfo.nextSeparator, isMouseInside: false)
     }
@@ -615,34 +632,21 @@ class TableGroupView: ClickHoverStackView {
     }
 
     private func updateRowCornerRadius() {
+        let cornerRadius = TableGroupView.cardCornerRadius
         rowInfoTables.forEach { table in
             for (index, rowInfo) in table.enumerated() {
-                if #available(macOS 10.13, *) {
-                    if table.count == 1 {
-                        rowInfo.view.layer?.cornerRadius = TableGroupView.cornerRadius
-                        rowInfo.view.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner, .layerMinXMinYCorner, .layerMaxXMinYCorner]
-                    } else if index == 0 {
-                        rowInfo.view.layer?.cornerRadius = TableGroupView.cornerRadius
-                        rowInfo.view.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
-                    } else if index == table.count - 1 {
-                        rowInfo.view.layer?.cornerRadius = TableGroupView.cornerRadius
-                        rowInfo.view.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-                    } else {
-                        rowInfo.view.layer?.cornerRadius = 0
-                        rowInfo.view.layer?.maskedCorners = []
-                    }
+                if table.count == 1 {
+                    rowInfo.view.layer?.cornerRadius = cornerRadius
+                    rowInfo.view.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner, .layerMinXMinYCorner, .layerMaxXMinYCorner]
+                } else if index == 0 {
+                    rowInfo.view.layer?.cornerRadius = cornerRadius
+                    rowInfo.view.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+                } else if index == table.count - 1 {
+                    rowInfo.view.layer?.cornerRadius = cornerRadius
+                    rowInfo.view.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
                 } else {
-                    if index == 0 {
-                        // Degraded experience, rounded corners will appear in the lower left and lower right corners.
-                        rowInfo.view.layer?.cornerRadius = TableGroupView.cornerRadius
-                    }
-                    if index == table.count - 1 {
-                        // Degraded experience, rounded corners will appear in the upper left and upper right corners.
-                        rowInfo.view.layer?.cornerRadius = TableGroupView.cornerRadius
-                    }
-                    if 0 < index && index < table.count - 1 {
-                        rowInfo.view.layer?.cornerRadius = 0
-                    }
+                    rowInfo.view.layer?.cornerRadius = 0
+                    rowInfo.view.layer?.maskedCorners = []
                 }
             }
         }
@@ -653,6 +657,8 @@ class ClickHoverStackView: NSStackView {
     var onClick: EventClosure?
     var onMouseEntered: EventClosure?
     var onMouseExited: EventClosure?
+    // Background box shown on hover; a non-arranged subview pinned behind the row's content.
+    var hoverBackground: NSBox?
     private var hoverTrackingArea: NSTrackingArea?
 
     override func updateTrackingAreas() {

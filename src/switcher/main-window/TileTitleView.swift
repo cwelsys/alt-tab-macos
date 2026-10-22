@@ -21,6 +21,7 @@ class TileTitleView: NSTextField {
     /// Not marked `override`: `NSView`'s `CALayerDelegate` conformance is via Objective-C and
     /// Swift doesn't expose the method as overridable. Providing it here at the Swift level
     /// installs it for the runtime to find when the layer asks the delegate for actions.
+    // periphery:ignore - CALayerDelegate, called by CoreAnimation through the ObjC runtime
     @objc func action(for layer: CALayer, forKey event: String) -> CAAction? {
         switch event {
         case "position", "bounds", "frame", "hidden", "opacity", "transform":
@@ -48,8 +49,17 @@ class TileTitleView: NSTextField {
         super.draw(dirtyRect)
     }
 
+    /// Re-apply appearance-baked font/color so a recycled instance survives an appearance change
+    /// without being reallocated (which would free this tooltip owner; see TileView.reapplyAppearance).
+    func reapplyAppearance() {
+        font = Appearance.font
+        textColor = Appearance.fontColor
+        fixHeight()
+    }
+
+    /// One line, always: `TilesView.labelLineHeight()` says why the label's own content must not decide.
     func fixHeight() {
-        frame.size.height = cell!.cellSize.height
+        frame.size.height = TilesView.labelLineHeight()
     }
 
     func setWidth(_ width: CGFloat) {

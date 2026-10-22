@@ -22,10 +22,13 @@ class StatusIconsView: FlippedView {
     var icons: [Icon]
     private var visibleCount = 0
     private var tooltipsDirty = true
-    /// Single-character cell size, cached at init for the layout cache
-    let iconCellSize: NSSize
+    private var tooltipStrings: [NSView.ToolTipTag: String] = [:]
+    /// Single-character cell size, recomputed on appearance changes for the layout cache
+    var iconCellSize: NSSize
 
+    // periphery:ignore - AppKit private overrides, found by the ObjC runtime rather than called
     @objc func _windowChangedKeyState() {}
+    // periphery:ignore - AppKit private overrides, found by the ObjC runtime rather than called
     @objc func _layoutSubtreeWithOldSize(_ oldSize: NSSize) {}
 
     convenience init() {
@@ -33,11 +36,22 @@ class StatusIconsView: FlippedView {
     }
 
     override init(frame: NSRect) {
+        icons = Self.defaultSymbols.map { Icon(symbol: $0.0.rawValue, tooltip: $0.1) }
+        iconCellSize = Self.measureIconCellSize()
+        super.init(frame: frame)
+    }
+
+    private static func measureIconCellSize() -> NSSize {
         let font = NSFont(name: "SF Pro Text", size: (Appearance.fontHeight * 0.85).rounded())!
         let measureAttrs: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: TileFontIconView.paragraphStyle]
-        icons = Self.defaultSymbols.map { Icon(symbol: $0.0.rawValue, tooltip: $0.1) }
-        iconCellSize = NSAttributedString(string: Symbols.circledNumber0.rawValue, attributes: measureAttrs).size()
-        super.init(frame: frame)
+        return NSAttributedString(string: Symbols.circledNumber0.rawValue, attributes: measureAttrs).size()
+    }
+
+    /// Re-apply appearance-baked metrics so a recycled instance survives an appearance change
+    /// without being reallocated (which would free this tooltip owner; see TileView.reapplyAppearance).
+    func reapplyAppearance() {
+        iconCellSize = Self.measureIconCellSize()
+        tooltipsDirty = true
     }
 
     static func cachedAttrString(for symbol: String) -> NSAttributedString {
@@ -101,6 +115,16 @@ class StatusIconsView: FlippedView {
         guard tooltipsDirty else { return }
         tooltipsDirty = false
         removeAllToolTips()
+        tooltipStrings.removeAll()
+        forEachVisibleIcon { icon, rect in
+            guard let tooltip = icon.tooltip else { return }
+            tooltipStrings[addToolTip(rect, owner: self, userData: nil)] = tooltip
+        }
+    }
+
+    /// The tooltip rects and the glyphs must land in the same slots, so both get their geometry
+    /// here: icons fill from the trailing edge inwards, one `iconWidth` cell each.
+    private func forEachVisibleIcon(_ body: (Icon, NSRect) -> Void) {
         let iconWidth = TilesView.layoutCache.iconWidth
         let iconHeight = TilesView.layoutCache.iconHeight
         let isLTR = App.shared.userInterfaceLayoutDirection == .leftToRight
@@ -110,24 +134,19 @@ class StatusIconsView: FlippedView {
             guard icon.visible else { continue }
             offset += iconWidth
             let x = isLTR ? frame.width - offset : offset - iconWidth
-            if let tooltip = icon.tooltip {
-                _ = addToolTip(NSRect(x: x, y: yOffset, width: iconWidth, height: iconHeight), owner: tooltip as NSString, userData: nil)
-            }
+            body(icon, NSRect(x: x, y: yOffset, width: iconWidth, height: iconHeight))
         }
+    }
+
+    // periphery:ignore - NSViewToolTipOwner, called by AppKit through the ObjC runtime
+    @objc func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        return tooltipStrings[tag] ?? ""
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard visibleCount > 0 else { return }
-        let iconWidth = TilesView.layoutCache.iconWidth
-        let iconHeight = TilesView.layoutCache.iconHeight
-        let isLTR = App.shared.userInterfaceLayoutDirection == .leftToRight
-        let yOffset = ((frame.height - iconHeight) / 2).rounded()
-        var offset = CGFloat(0)
-        for icon in icons {
-            guard icon.visible else { continue }
-            offset += iconWidth
-            let x = isLTR ? frame.width - offset : offset - iconWidth
-            Self.cachedAttrString(for: icon.symbol).draw(at: NSPoint(x: x, y: yOffset))
+        forEachVisibleIcon { icon, rect in
+            Self.cachedAttrString(for: icon.symbol).draw(at: rect.origin)
         }
     }
 }

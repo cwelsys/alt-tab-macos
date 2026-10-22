@@ -1,34 +1,46 @@
 import Cocoa
-import ApplicationServices.HIServices.AXNotificationConstants
+import ApplicationServices.HIServices.AXUIElement
 
+@dynamicMemberLookup
 class Application: NSObject {
     // kvObservers should be listed first, so it gets deinit'ed first; otherwise it can crash
     var kvObservers: [NSKeyValueObservation]?
+    /// Canonical data record this application exposes to the switcher's logic kernels (see
+    /// `ApplicationState`). The subscript below forwards `app.pid` / `app.bundleIdentifier` /
+    /// `app.localizedName` / `app.isHidden` through here, so call sites read/write `state`'s
+    /// fields by their original names without per-property boilerplate on this class.
+    var state: ApplicationState
     var runningApplication: NSRunningApplication
     var axUiElement: AXUIElement?
-    var axObserver: AXObserver?
-    var isReallyFinishedLaunching = false
-    var localizedName: String?
-    var bundleIdentifier: String?
     var bundleURL: URL?
     var executableURL: URL?
-    var pid: pid_t
-    var isHidden: Bool
-    var hasBeenActiveOnce: Bool
     var icon: CGImage?
+    /// Pixel width of the representation `NSImage` handed us for `icon`. When it is below the
+    /// requested source width, `appIconWithoutPadding` had to upscale, and the tile looks soft.
+    /// Reported in the debug profile: it is the only way to tell a blurry icon caused by a
+    /// low-res source apart from one caused by an undersized `maxPossibleAppIconSize`.
+    var iconSourcePixels: Int?
     var dockLabel: String?
+    /// Mirrors of the two `NSRunningApplication` properties this class reads repeatedly. Reading either one
+    /// off `runningApplication` triggers a full LaunchServices dynamic-property refresh, and
+    /// `canShowWindowlessPlaceholder` reads three of them per call. Both are KVO-compliant, so the observers
+    /// below keep these exact instead of re-fetching. Seeded before `ensureAxUiElement()`, which reads
+    /// `activationPolicy` during `init`.
+    private(set) var activationPolicy: NSApplication.ActivationPolicy
+    private(set) var isTerminated: Bool
     var focusedWindow: Window? = nil
     var alreadyRequestedToQuit = false
+    /// The tracking pipeline's identity for this process, so a late teardown cannot hit a replacement that
+    /// reused the pid (`AxObserverRegistry.processExited`).
+    var trackingGeneration: UInt64 = 0
     var debugId: String
 
-    static let notifications = [
-        kAXApplicationActivatedNotification,
-        kAXMainWindowChangedNotification,
-        kAXFocusedWindowChangedNotification,
-        kAXWindowCreatedNotification,
-        kAXApplicationHiddenNotification,
-        kAXApplicationShownNotification,
-    ]
+    /// Forwards every `ApplicationState` field by name — `app.pid` resolves to `state.pid`,
+    /// `app.isHidden = true` writes through. Replaces a stack of one-per-field computed properties.
+    subscript<T>(dynamicMember keyPath: WritableKeyPath<ApplicationState, T>) -> T {
+        get { state[keyPath: keyPath] }
+        set { state[keyPath: keyPath] = newValue }
+    }
 
     private static let appIconPadding: CGFloat = {
         // Tahoe redesigned app icons. Keeping their rounded look, and reducing their size; we trim that padding
@@ -36,10 +48,7 @@ class Application: NSObject {
             return 84
         }
         // Big Sur redesigned app icons. A big change from square icons to rounded icons, and reducing their size; we trim that padding
-        if #available(macOS 11.0, *) {
-            return 24
-        }
-        return 0
+        return 24
     }()
 
     /// Converting NSImage to CGImage may seem simple, but it's actually very tricky. Lots of time has been put to make it work robustly
@@ -49,7 +58,9 @@ class Application: NSObject {
     ///   * icon.draw() -> returns nil for some users (could never reproduce it locally)
     ///   * icon.bestRepresentation() > bestRep.draw(in:) -> returns nil for some users (could never reproduce it locally)
     /// MacOS Big Sur also introduced a constant padding around app icons. It was later increased with Tahoe. We have to crop it
-    static func appIconWithoutPadding(_ icon: NSImage?) -> CGImage? {
+    /// Returns the cropped icon, plus the pixel width of the source representation `NSImage` gave us
+    /// (below `sourceWidth` means we upscaled, i.e. the tile will look soft).
+    static func appIconWithoutPadding(_ icon: NSImage?) -> (image: CGImage, sourcePixels: Int)? {
         guard let icon else { return nil }
         let finalWidth = max(TilesPanel.maxPossibleAppIconSize.width, TilesPanel.maxPossibleAppIconSize.height)
         // we hardcode cropping values based on a reference 1024 icon, and depending on the macOS version
@@ -58,8 +69,7 @@ class Application: NSObject {
         let sourceWidth = finalWidth + padding * 2
         // we ask the NSImage for the closest image it has to our desired size. It's likely to return a 1024x1024 or 512x512 image; whichever is closest
         var proposedRect = CGRect(origin: .zero, size: NSSize(width: sourceWidth, height: sourceWidth))
-        // this convoluted style avoids a crash on macOS 10.13 (see #5255)
-        let hints : [NSImageRep.HintKey : NSNumber] = [.interpolation : NSNumber(value: NSImageInterpolation.high.rawValue)]
+        let hints: [NSImageRep.HintKey: NSNumber] = [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)]
         guard let cgImage = icon.cgImage(forProposedRect: &proposedRect, context: nil, hints: hints) else { return nil }
         // we have to crop this image; let's scale our intended padding, given the image size we got
         let paddingScaled = padding * (CGFloat(cgImage.width) / sourceWidth)
@@ -67,62 +77,87 @@ class Application: NSObject {
               let context = CGContext(data: nil, width: Int(finalWidth), height: Int(finalWidth), bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue).union(.byteOrder32Little).rawValue) else { return nil }
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(origin: .zero, size: NSSize(width: finalWidth, height: finalWidth)))
-        return context.makeImage()
+        guard let result = context.makeImage() else { return nil }
+        return (result, cgImage.width)
     }
 
-    init(_ runningApplication: NSRunningApplication) {
+    init(_ runningApplication: NSRunningApplication, pid: pid_t) {
         self.runningApplication = runningApplication
-        pid = runningApplication.processIdentifier
-        isHidden = runningApplication.isHidden
-        hasBeenActiveOnce = runningApplication.isActive
-        localizedName = runningApplication.localizedName
-        bundleIdentifier = runningApplication.bundleIdentifier
+        state = ApplicationState(
+            pid: pid,
+            bundleIdentifier: runningApplication.bundleIdentifier,
+            localizedName: runningApplication.localizedName,
+            isHidden: runningApplication.isHidden)
+        activationPolicy = runningApplication.activationPolicy
+        isTerminated = runningApplication.isTerminated
         bundleURL = runningApplication.bundleURL
         executableURL = runningApplication.executableURL
-        debugId = "(pid:\(pid) \(bundleIdentifier ?? bundleURL?.absoluteString ?? executableURL?.absoluteString ?? localizedName))"
+        debugId = "(pid:\(state.pid) \(state.bundleIdentifier ?? bundleURL?.absoluteString ?? executableURL?.absoluteString ?? state.localizedName))"
         super.init()
-        Logger.info { self.debugId }
-        observeEventsIfEligible()
+        // debug, not info: this fires for EVERY running process AltTab tracks, so at launch it printed ~50
+        // lines of daemons and agents that can never appear in the switcher (PowerChime, loginwindow,
+        // AXVisualSupportAgent…). A process listing is not what a bug report needs; `DebugProfile` already
+        // reports the count, and `RunningApplicationsEvents` logs launches and quits.
+        Logger.debug { self.debugId }
+        // Here rather than at a call site: a process reaches the model through `Applications.createActualApp`
+        // AND through the synchronous `findOrCreate` an AX/WindowServer event for an unknown pid takes, and
+        // hooking only the first left every app discovered by the second with no AX observer at all.
+        AttentionEngine.processStarted(state.pid)
+        trackingGeneration = AttentionEngine.generation(of: state.pid)
+        AxObserverRegistry.shared.processStarted(state.pid)
+        ensureAxUiElement()
         kvObservers = [
-            runningApplication.observe(\.isFinishedLaunching, options: [.new]) { [weak self] _, _ in
+            observeMirror(\.activationPolicy) { [weak self] app, _ in
                 guard let self else { return }
-                self.observeEventsIfEligible()
+                self.activationPolicy = app.activationPolicy
+                if self.canShowWindowlessPlaceholder() { _ = self.addWindowlessWindowIfNeeded() }
+                else { self.removeWindowlessAppWindow() }
+                self.ensureAxUiElement()
             },
-            runningApplication.observe(\.activationPolicy, options: [.new]) { [weak self] _, _ in
-                guard let self else { return }
-                if self.runningApplication.activationPolicy != .regular {
-                    self.removeWindowlessAppWindow()
-                }
-                self.observeEventsIfEligible()
+            observeMirror(\.isTerminated) { [weak self] app, _ in
+                self?.isTerminated = app.isTerminated
             },
-        ]
+        ].compactMap { $0 }
+    }
+
+    /// Observing an `NSRunningApplication` property makes AppKit subscribe to a LaunchServices notification
+    /// callback, and when that subscription fails AppKit raises NSInternalInconsistencyException
+    /// ("Failed to register for runningApplicationNotificationCallback") instead of returning, which
+    /// terminated AltTab from `init`. Losing an observer only costs the mirror's freshness: the value
+    /// seeded above stands, and `RunningApplicationsEvents` still sees launches and quits.
+    private func observeMirror<Value>(_ keyPath: KeyPath<NSRunningApplication, Value>,
+                                      _ handler: @escaping (NSRunningApplication, NSKeyValueObservedChange<Value>) -> Void) -> NSKeyValueObservation? {
+        var observation: NSKeyValueObservation?
+        guard ObjCExceptionCatcher.attempt({
+            observation = self.runningApplication.observe(keyPath, options: [.new], changeHandler: handler)
+        }) else {
+            Logger.warning { "KVO registration refused by LaunchServices \(self.debugId)" }
+            return nil
+        }
+        return observation
     }
 
     deinit {
-        Logger.info { self.debugId }
-    }
-
-    /// Symmetric counterpart to the `CFRunLoopAddSource` in `observeEvents()`. See
-    /// `Window.releaseAxObserver()` for the rationale (orphaned AXObserver sources pile
-    /// up on the AX events thread runloop forever otherwise — issue #5612).
-    /// Called from `Applications.removeRunningApplications`.
-    func releaseAxObserver() {
-        if let axObserver, let runLoop = BackgroundWork.accessibilityEventsThread?.runLoop {
-            CFRunLoopRemoveSource(runLoop, AXObserverGetRunLoopSource(axObserver), .commonModes)
+        Logger.debug { self.debugId }
+        // Safety net for any path that drops an Application without going through
+        // `Applications.removeRunningApplications`. Checked against the generation this object registered,
+        // so a late deinit cannot tear down a replacement process that reused the pid.
+        AxObserverRegistry.shared.processExited(state.pid, generation: trackingGeneration)
+        // Removing the observation raises the same AppKit exception as registering it (see `observeMirror`),
+        // here when the notification XPC service has gone away: the observed app terminated, or we are
+        // quitting. Invalidate inside an ObjC try/catch, so the automatic ivar destroy below is a no-op.
+        let observers = kvObservers
+        kvObservers = nil
+        ObjCExceptionCatcher.catching {
+            observers?.forEach { $0.invalidate() }
         }
-        axObserver = nil
     }
 
-
-    func observeEventsIfEligible() {
-        if runningApplication.activationPolicy != .prohibited && !isReallyFinishedLaunching {
-            if axUiElement == nil {
-                axUiElement = AXUIElementCreateApplication(pid)
-            }
-            if axObserver == nil {
-                AXObserverCreate(pid, AccessibilityEvents.axObserverCallback, &axObserver)
-            }
-            observeEvents()
+    func ensureAxUiElement() {
+        // The app-level observer registry owns semantic notifications. This element is the separate handle
+        // used for discovery reads (subrole/title/tabs), the focused-window seed, and window actions.
+        if activationPolicy != .prohibited && axUiElement == nil {
+            axUiElement = AXUIElementCreateApplication(self.pid)
         }
     }
 
@@ -130,59 +165,41 @@ class Application: NSObject {
         guard icon == nil else { return }
         BackgroundWork.screenshotsQueue.addOperation { [weak self] in
             guard let self, self.icon == nil else { return }
-            let r = Application.appIconWithoutPadding(runningApplication.icon)
+            let r = Application.appIconWithoutPadding(self.runningApplication.icon)
             DispatchQueue.main.async { [weak self] in
-                self?.icon = r
+                self?.icon = r?.image
+                self?.iconSourcePixels = r?.sourcePixels
             }
         }
-    }
-
-    private func observeEvents() {
-        guard let axObserver else { return }
-        AXCallScheduler.shared.schedule(key: "sub-app-\(pid)", context: debugId, pid: pid) { [weak self] in
-            guard let self, !self.isReallyFinishedLaunching else { return }
-            if try self.axUiElement!.subscribeToNotification(axObserver, Application.notifications.first!) {
-                Logger.debug { "Subscribed to app: \(self.debugId)" }
-                if !self.isReallyFinishedLaunching {
-                    // some apps have `isFinishedLaunching == true` but are actually not finished, and will return .cannotComplete
-                    // we consider them ready when the first subscription succeeds
-                    // windows opened before that point won't send a notification, so check those windows manually here
-                    self.isReallyFinishedLaunching = true
-                    for notification in Application.notifications.dropFirst() {
-                        AXCallScheduler.shared.schedule(key: "sub-app-\(self.pid)-\(notification)", context: self.debugId, pid: self.pid) { [weak self] in
-                            try self?.axUiElement!.subscribeToNotification(axObserver, notification)
-                        }
-                    }
-                    DispatchQueue.main.async { [weak self] in
-                        // apps don't always create kAXApplicationActivatedNotification upon launch; we update frontmostPid in case it has changed
-                        Applications.frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                        // apps don't always send kAXWindowCreatedNotification upon launch; we manually check to prevent missing windows
-                        guard let self else { return }
-                        if addWindowlessWindowIfNeeded() != nil {
-                            App.refreshOpenUiAfterExternalEvent([])
-                        }
-                        Applications.manuallyUpdateWindows(self)
-                    }
-                }
-            }
-        }
-        CFRunLoopAddSource(BackgroundWork.accessibilityEventsThread.runLoop, AXObserverGetRunLoopSource(axObserver), .commonModes)
     }
 
     @discardableResult
     func addWindowlessWindowIfNeeded() -> Window? {
-        guard runningApplication.activationPolicy == .regular && !runningApplication.isTerminated
-               && !(Windows.list.contains { $0.application.pid == pid }) else { return nil }
+        guard canShowWindowlessPlaceholder() else { return nil }
         let window = Window(self)
         Windows.appendWindow(window)
         focusedWindow = nil
+        // The add/remove pair is logged because the placeholder's LIFECYCLE was the #5849 bug: it is added
+        // while an app's only window looks phantom, and one un-phantom path forgot to remove it, so the app
+        // showed two tiles forever. Nothing recorded either step, so it had to be inferred from the tiles.
+        Logger.debug { "windowless + \(self.runningApplication.localizedName ?? "?") pid=\(self.pid) (no non-phantom window)" }
         App.refreshOpenUiAfterExternalEvent([])
         return window
     }
 
+    private func canShowWindowlessPlaceholder() -> Bool {
+        let ownWindows = Windows.list.filter { $0.application.pid == state.pid }
+        return WindowlessApplicationResolver.shouldCreate(
+            isRegular: activationPolicy == .regular,
+            isTerminated: isTerminated,
+            hasExistingPlaceholder: ownWindows.contains { $0.isWindowlessApp },
+            hasNonPhantomWindow: ownWindows.contains { !$0.isWindowlessApp && !$0.isPhantom })
+    }
+
     func removeWindowlessAppWindow() {
-        guard let windowlessAppWindow = (Windows.list.first { $0.isWindowlessApp == true && $0.application.pid == pid }) else { return }
+        guard let windowlessAppWindow = (Windows.list.first { $0.isWindowlessApp == true && $0.application.pid == self.pid }) else { return }
         Windows.removeWindows([windowlessAppWindow], false)
+        Logger.debug { "windowless - \(self.runningApplication.localizedName ?? "?") pid=\(self.pid)" }
         App.refreshOpenUiAfterExternalEvent([])
     }
 
@@ -195,7 +212,7 @@ class Application: NSObject {
     }
 
     func canBeQuit() -> Bool {
-        return bundleIdentifier != "com.apple.finder" || Preferences.finderShowsQuitMenuItem
+        return self.bundleIdentifier != "com.apple.finder" || Preferences.finderShowsQuitMenuItem
     }
 
     func quit() {
