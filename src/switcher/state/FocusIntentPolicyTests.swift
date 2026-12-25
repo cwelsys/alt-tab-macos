@@ -7,6 +7,14 @@ final class FocusIntentPolicyTests: XCTestCase {
     private let terminal: pid_t = 600
     private let finder: pid_t = 700
 
+    func testOnlyReturningToADifferentWindowOfABackgroundAppCanRequireDragPreparation() {
+        XCTAssertTrue(FocusIntentPolicy.returningToSibling(1, finder, frontPid: safari, focusedWid: 2))
+        XCTAssertFalse(FocusIntentPolicy.returningToSibling(1, finder, frontPid: finder, focusedWid: 2))
+        XCTAssertFalse(FocusIntentPolicy.returningToSibling(1, finder, frontPid: safari, focusedWid: 1))
+        XCTAssertFalse(FocusIntentPolicy.returningToSibling(1, finder, frontPid: safari, focusedWid: nil))
+        XCTAssertFalse(FocusIntentPolicy.returningToSibling(1, finder, frontPid: nil, focusedWid: 2))
+    }
+
     func testDeferredRaiseRequiresTheSameNativeFocusAtExecution() {
         XCTAssertTrue(FocusOutcomePolicy.mayRaise(1, safari, frontPid: safari, focusedWid: 1,
             current: true, now: 10.2, deadline: 11))
@@ -206,6 +214,19 @@ final class FocusIntentPolicyTests: XCTestCase {
         XCTAssertNil(policy.awaitedAnswer(now: 0.07))
     }
 
+    func testOnlyTheCurrentSwitchTargetCanConfirmARapidVisit() {
+        var policy = FocusIntentPolicy()
+        let first = policy.request(wid: 1, pid: safari, now: 0)
+        let second = policy.request(wid: 2, pid: safari, now: 0.02)
+        XCTAssertFalse(policy.mayProceed(first))
+        XCTAssertTrue(policy.mayProceed(second))
+        XCTAssertNil(policy.awaitedGeneration(from: safari, window: 1, now: 0.03))
+        XCTAssertNil(policy.awaitedGeneration(from: terminal, window: 2, now: 0.03))
+        XCTAssertEqual(policy.awaitedGeneration(from: safari, window: 2, now: 0.03), second)
+        policy.heardBack(pid: safari)
+        XCTAssertNil(policy.awaitedGeneration(from: safari, window: 2, now: 0.04))
+    }
+
     /// The read can beat the app to its own key change, and then names the window being left.
     func testAnAnswerNamingAnotherWindowOfTheAwaitedAppIsAskedAgain() {
         var policy = FocusIntentPolicy()
@@ -235,6 +256,16 @@ final class FocusIntentPolicyTests: XCTestCase {
                                                now: FocusIntentPolicy.repairHorizon + 0.01))
         policy.heardBack(pid: safari)
         XCTAssertFalse(policy.answeredTooEarly(pid: safari, wid: 2, attempt: 0, now: 0.02))
+    }
+
+    func testFocusedWindowReadPropagatesOnlyBusyErrors() {
+        XCTAssertThrowsError(try FocusIntentPolicy.focusedWindowAnswer { () -> CGWindowID? in throw AxError.appUnresponsive }) { error in
+            guard case AxError.appUnresponsive = error else { return XCTFail("The scheduler requires the original busy error") }
+        }
+        XCTAssertNil(try FocusIntentPolicy.focusedWindowAnswer { () -> CGWindowID? in throw AxError.noAnswer })
+        XCTAssertNil(try FocusIntentPolicy.focusedWindowAnswer { () -> CGWindowID? in throw NSError(domain: "test", code: 1) })
+        XCTAssertNil(try FocusIntentPolicy.focusedWindowAnswer { nil as CGWindowID? })
+        XCTAssertEqual(try FocusIntentPolicy.focusedWindowAnswer { CGWindowID(1) }, 1)
     }
 
     /// An operation that bailed before its read never answers, so the wait expires on the same horizon a

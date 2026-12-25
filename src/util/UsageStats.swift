@@ -1,5 +1,8 @@
 /// Usage counters, stored as a list of unix-second timestamps per key.
 ///
+/// The timestamps are the storage format, not an implementation detail: `count(_:since:)` and
+/// `prune` slice them by a date window, so nothing here may round, bucket or de-duplicate them.
+///
 /// The arrays live in memory and are written back on a debounce: reading the whole array out of `UserDefaults`
 /// (an `as? [Int]` conditional cast, per element) and writing it back on every summon showed up on a 51s
 /// Instruments trace, against an array that grows all year. The cache is owned by `writeQueue`; reads hop onto it.
@@ -7,7 +10,7 @@ struct UsageStats {
     private static let defaults = UserDefaults(suiteName: "\(App.bundleIdentifier).usage")!
     private static let writeQueue = DispatchQueue(label: "UsageStats.writeQueue", qos: .utility)
     private static let maxAge: TimeInterval = 365 * 24 * 3600
-    private static let allKeys = ["triggers", "searches"]
+    private static let allKeys = ["triggers", "searches", "triggersExtraShortcuts"]
     /// A summon burst (hold-to-cycle) records repeatedly; coalescing costs at most this much unflushed data
     /// if the app is killed rather than quit, which for usage counters is a better trade than one full array
     /// write per summon. `flushNow` covers the normal quit.
@@ -24,8 +27,12 @@ struct UsageStats {
     static var qaPinned: [String: [Int]]?
     #endif
 
-    static func recordTrigger() {
+    static func recordTrigger(_ shortcutIndex: Int) {
         record("triggers")
+        if shortcutIndex > 0 && shortcutIndex < Preferences.maxShortcutCount {
+            record("triggersExtraShortcuts")
+            SearchDiscoveryHint.shared.extraShortcutWasUsed()
+        }
     }
 
     static func recordSearchIfFirst() {
@@ -44,6 +51,14 @@ struct UsageStats {
         }
     }
 
+    static func loadPreviousExtraShortcut(_ completion: @escaping (Bool?) -> Void) {
+        writeQueue.async {
+            let raw = defaults.object(forKey: "triggersExtraShortcuts")
+            let used = raw == nil ? false : (raw as? [Int]).map { !$0.isEmpty }
+            DispatchQueue.main.async { completion(used) }
+        }
+    }
+
     static func resetSession() {
         searchRecordedThisSession = false
     }
@@ -53,7 +68,11 @@ struct UsageStats {
         return getTimestamps(key).count { $0 >= threshold }
     }
 
-    static var triggerCount: Int { count("triggers", since: Date.distantPast) }
+    static func formatCount(_ count: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        return formatter.string(from: NSNumber(value: count)) ?? "\(count)"
+    }
 
     static func prune() {
         let cutoff = Int(Date().timeIntervalSince1970 - maxAge)

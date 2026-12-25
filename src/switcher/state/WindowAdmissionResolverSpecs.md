@@ -16,6 +16,8 @@ giving either source universal authority.
    `AXDialog` and its sidebar as `AXStandardWindow`, the same subroles every ordinary AppKit window carries.
    The gate binds exact attention too, because an app key-focuses its own HUD through `kAXFocusedWindow`
    exactly as a real window does, so gating only discovery would delay the surface by one focus event.
+   Below the ordinary level is the desktop's layer, and nothing vouches for a surface there, not even
+   `kAXMain`: QSpace Pro's replacement desktop is marked main once an icon on it is selected (#6125).
 4. Exact attention makes a parentless, admissibly-placed surface a destination even when AX is absent or
    unconventional, but it cannot override an auxiliary subrole or a role that is not a window. It never
    refuses what discovery admits: Emacs 29.4 reports its frames as role `AXTextField` with subrole
@@ -33,7 +35,9 @@ giving either source universal authority.
 8. A substantial, titled AXWindow root is a custom-toolkit destination. This generic rule replaces app-name
    exceptions for Steam, Wine, presentation windows and similar unconventional apps.
 9. Size is an acquisition prior, never a rejection gate: level-zero surfaces are inspected even when small,
-   substantial surfaces are inspected at every level, and exact attention bypasses the optimization.
+   substantial surfaces can be inspected on a direct event, and exact attention bypasses the size check.
+   The inventory keeps observing substantial surfaces below the normal level without querying their AX elements.
+   A subsequent inventory can acquire the same window ID once the surface rises to the normal level.
 10. A result is recomputed whenever semantic evidence is refreshed. No acceptance or rejection is permanent.
 
 ## Boundaries
@@ -53,3 +57,12 @@ focus (Raycast's palette, CoreServicesUIAgent's Gatekeeper alert) is not an app 
 When WindowServer has already named a positive process id, that id remains the application's identity even if
 `NSRunningApplication.processIdentifier` reports `-1` (briefly during lifecycle notifications, or permanently for
 Xcode's Device Hub). Discovery without either positive id is ignored.
+
+## AltTab’s own windows
+
+The switcher panel, selected-window preview, search tip, floating popover anchor and permission confetti
+are presentation surfaces. They cannot become destinations, trigger accessibility discovery for their
+parent, or hold the list open for a newly arriving tab. A sheet belonging to a regular window still
+resolves to its parent. Settings, About and other titled AltTab windows follow ordinary admission rules,
+including when they are implemented as panels. An unmarked borderless AppKit popover remains ineligible
+on attention even during the first frames when its window level is normal.

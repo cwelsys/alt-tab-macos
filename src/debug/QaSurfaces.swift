@@ -68,6 +68,7 @@ enum QaSurfaces {
     private static var currentId: String?
     private static var windowsBefore = Set<UInt32>()
     private static var popovers = NSHashTable<NSPopover>.weakObjects()
+    private static var visualPopoverAnchor: NSWindow?
     private static var observingPopovers = false
     private static var renderGeneration = 0
     private static var settlingGeneration: Int?
@@ -104,6 +105,7 @@ enum QaSurfaces {
         pinVolatileContent()
         closeAll(keepSettings: surface.inSettings)
         currentId = id
+        AnchoredPopover.qaPositioningView = positioningView
         let generation = renderGeneration
         if id != "switcher" { App.shared.activate(ignoringOtherApps: true) }
         if surface.inSettings { SettingsWindow.shared?.disableScreenUpdatesUntilFlush() }
@@ -120,6 +122,24 @@ enum QaSurfaces {
 
     static func shown() -> Shown {
         disableAnimations()
+        if #available(macOS 27.3, *), currentId == "menubar.menu", Menubar.statusItem?.menu === Menubar.menu {
+            let menuLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+            let ids = onScreenWindowNumbers { ($0[kCGWindowLayer as String] as? Int) == menuLayer }
+            return Shown(wids: ids.filter { !windowsBefore.contains($0) }, pages: 1)
+        }
+        if #available(macOS 27.3, *), currentId?.hasPrefix("alert.") == true {
+            let alert: NSWindow?
+            if let sheet = current?.windows { alert = sheet().first } else { alert = NSApp.modalWindow }
+            guard let alert, alert.isVisible, alert.isKeyWindow else { return Shown(wids: [], pages: 1) }
+            if let editor = alert.firstResponder as? NSTextView, editor.isFieldEditor {
+                // The separate sheet can still display the preselected key for one frame.
+                editor.setSelectedRange(NSRange(location: 0, length: 0))
+                alert.makeFirstResponder(nil)
+                settleLayout(alert)
+                return Shown(wids: [], pages: 1)
+            }
+            return Shown(wids: captureIds(for: alert), pages: 1)
+        }
         let windows = current?.windows?() ?? []
         let pages = current?.pager?()?.pages ?? 1
         let wids = windows.isEmpty
@@ -184,12 +204,15 @@ enum QaSurfaces {
         Menubar.menu.cancelTrackingWithoutAnimation()
         if NSApp.modalWindow != nil { NSApp.abortModal() }
         popovers.allObjects.forEach { $0.close() }
+        AnchoredPopover.qaPositioningView = nil
+        visualPopoverAnchor?.orderOut(nil)
         Popover.shared.hide()
         if SwitcherSession.isActive { App.hideUi() }
-        if let settings = SettingsWindow.shared, let sheet = settings.attachedSheet {
+        for parent in [SettingsWindow.shared, FeedbackWindow.shared].compactMap({ $0 }) {
+            guard let sheet = parent.attachedSheet else { continue }
             sheet.animationBehavior = .none
             QaSheetAnimation.disable(on: sheet)
-            settings.endSheet(sheet)
+            parent.endSheet(sheet)
             sheet.orderOut(nil)
         }
         if !keepSettings { SettingsWindow.qaDiscard() }
@@ -263,26 +286,35 @@ enum QaSurfaces {
         ]
     }
 
-    /// Alerts run a modal loop of their own, so they are opened on the next turn of the main loop and the
-    /// harness finds their window among the ones that appeared. `closeAll` aborts the loop, and every caller
-    /// here reads an aborted alert as neither of its buttons, so nothing is reset, activated or sent.
+    /// Alerts are opened on the next turn of the main loop: some run a modal loop of their own. The launch-time
+    /// ones are app-modal, and the harness finds their window among the ones that appeared. The others are sheets
+    /// on the Settings section they belong to, or on Feedback. `closeAll` aborts any loop and ends the sheets, and
+    /// every caller here reads that as neither of its buttons, so nothing is reset, activated or sent.
     private static func alertSurfaces() -> [Surface] {
-        let alerts: [(String, () -> Void)] = [
-            ("reset-settings", { GeneralTab.resetPreferences() }),
-            ("language-change", { GeneralTab.setLanguageCallback(NSControl()) }),
-            ("conflicting-shortcut", { _ = ControlsTab.confirmUnassigningConflict("• " + NSLocalizedString("Show", comment: "Menubar option")) }),
+        let appModal: [(String, () -> Void)] = [
             ("settings-not-saved.symlink", { PreferencesPersistenceCheck.debugShowDialog(symlinked: true) }),
             ("settings-not-saved.unwritable", { PreferencesPersistenceCheck.debugShowDialog(symlinked: false) }),
         ]
-        return alerts.map { name, show in
+        let settingsSheets: [(String, String?, () -> Void)] = [
+            ("reset-settings", "general", { GeneralTab.resetPreferences() }),
+            ("language-change", "general", { GeneralTab.setLanguageCallback(NSControl()) }),
+            ("conflicting-shortcut", "controls", { _ = ControlsTab.confirmUnassigningConflict("• " + NSLocalizedString("Show", comment: "Menubar option")) }),
+        ]
+        return appModal.map { name, show in
             Surface(id: "alert.\(name)", inSettings: false) {
                 later(show)
                 return Target()
             }
+        } + settingsSheets.map { name, section, show in
+            Surface(id: "alert.\(name)", inSettings: true) {
+                _ = settings(section)
+                later(show)
+                return Target(windows: { [SettingsWindow.shared?.attachedSheet].compactMap { $0 } })
+            }
         } + [Surface(id: "alert.feedback-confirm", inSettings: false) {
             _ = feedback("selectEnhancement")
             later { _ = FeedbackWindow.shared?.perform(NSSelectorFromString("sendCallback")) }
-            return Target()
+            return Target(windows: { [FeedbackWindow.shared?.attachedSheet].compactMap { $0 } })
         }]
     }
 
@@ -366,6 +398,31 @@ enum QaSurfaces {
     }
 
     // MARK: - holding things still
+
+    /// A wide popover is clamped to the screen edge, so its arrow moves with the status item's position
+    /// (including the clock's changing width). VR-01 uses a fixed anchor away from the edges; lifecycle
+    /// and ordinary presentations retain the real status item. The native arrow stays in the comparison.
+    private static func positioningView(_ proposed: NSView) -> NSView {
+        guard currentId != nil, proposed === Menubar.statusItem?.button,
+              let screen = proposed.window?.screen else { return proposed }
+        let window = visualPopoverAnchor ?? makeVisualPopoverAnchor()
+        visualPopoverAnchor = window
+        window.appearance = proposed.effectiveAppearance
+        window.setFrameOrigin(NSPoint(x: screen.frame.midX, y: screen.visibleFrame.maxY))
+        window.orderFrontRegardless()
+        return window.contentView!
+    }
+
+    private static func makeVisualPopoverAnchor() -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.ignoresMouseEvents = true
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        return window
+    }
 
     /// Relative to now, and re-pinned before every surface, so a week's count cannot drift as the run goes on.
     private static func pinVolatileContent() {
@@ -457,14 +514,33 @@ enum QaSurfaces {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
 
-    private static func onScreenWindowNumbers() -> [UInt32] {
+    /// AppKit can draw an alert in a separate on-screen window on macOS 27.3. Its logical
+    /// window stays key, but only the on-screen window is listed by ScreenCaptureKit.
+    private static func captureIds(for alert: NSWindow) -> [UInt32] {
+        guard let top = NSScreen.screens.first?.frame.maxY else { return [] }
+        let frame = alert.frame
+        let centre = CGPoint(x: frame.midX, y: top - frame.midY)
+        let candidates = onScreenWindowNumbers { info in
+            guard let raw = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: raw) else { return false }
+            return bounds.contains(centre) && abs(bounds.midX - centre.x) < 10 && abs(bounds.midY - centre.y) < 32
+                && abs(bounds.width - frame.width) < 180 && abs(bounds.height - frame.height) < 180
+        }
+        if let number = UInt32(exactly: alert.windowNumber), candidates.contains(number) { return [number] }
+        let parent = alert.sheetParent.flatMap { UInt32(exactly: $0.windowNumber) }
+        let appeared = candidates.filter { $0 != parent && !windowsBefore.contains($0) }
+        return appeared.count == 1 ? appeared : []
+    }
+
+    private static func onScreenWindowNumbers(matching predicate: ([String: Any]) -> Bool = { _ in true }) -> [UInt32] {
         let pid = ProcessInfo.processInfo.processIdentifier
         let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-        let excluded = Set([QAMenu.shared?.windowNumber, Menubar.statusItem?.button?.window?.windowNumber].compactMap { $0 })
+        let excluded = Set([QAMenu.shared?.windowNumber, Menubar.statusItem?.button?.window?.windowNumber,
+                            visualPopoverAnchor?.windowNumber].compactMap { $0 })
         return infos.compactMap { info in
             guard info[kCGWindowOwnerPID as String] as? pid_t == pid,
                   let number = info[kCGWindowNumber as String] as? UInt32,
-                  !excluded.contains(Int(number)) else { return nil }
+                  !excluded.contains(Int(number)), predicate(info) else { return nil }
             return number
         }
     }

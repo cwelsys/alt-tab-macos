@@ -65,7 +65,10 @@ wrong, which is what makes the #5981 tail as bad as it is.
 often it applies:
 
 1. **Reorder** so the stall lands after everything the user is waiting for. What #5981 did: the panel hides
-   and the focus request goes out in `beginHideUi`, all bookkeeping in `endHideUi`.
+   and the focus request goes out in `beginHideUi`. `endHideUi` ends logical session state;
+   `finishHideUi` waits until the panel is ordered out, then runs AppKit and event-tap cleanup on the next
+   main-queue turn. A new summon cancels that cleanup. Golden Gate S-21 captured a printable key reaching
+   the still-key panel during a 221ms dismissal stall, despite the target application already being frontmost.
 2. **Defer one runloop turn.** The CoreAnimation transaction commits when the turn ends, so `alphaValue = 0`
    or an `orderOut` earlier in the same turn has *not* reached the screen yet — blocking later in that turn
    keeps the old frame up. Anything that can stall and isn't itself the visible work belongs in a
@@ -100,11 +103,11 @@ no unbounded stall of the #5981 kind; the summon and the dismissal are where the
 | `TilesView.endSearchSession` — `stringValue` / `isEditable` | input-method services (`CursorUIViewService`, `CharacterPalette`) | dismissal | 3.017s in a reporter's unified log, plus `IMKServerXPCInvocation timed out`; 2–12ms measured here | deferred one turn (#5981), via `takeTheCaretFromTheField` |
 | `TilesView.disableSearchMode` — `isEditable` / `stringValue` | same, deactivation side | Escape while searching | 4-7ms measured here, ahead of the `refreshUi` that restores the unfiltered list; the reporter's follow-up flow (#5981, summon → search → Escape → arrows → Enter) is this path | deferred one turn, same `takeTheCaretFromTheField` as the dismissal |
 | `TilesView.enableSearchEditing` — `makeFirstResponder(searchField)` | same, activation side | summon in search style; search shortcut mid-session | <1ms measured; reporter's console shows `Create CursorUIViewService: TUINSRemoteViewController` 40–75ms after each summon | deferred one turn, with `giveTheFieldTheCaretNow` on the key path so a keystroke can't beat it |
-| `Windows.voiceOverWindow` — `makeFirstResponder(tile)` | in-process | every selection change | 0.10-0.16ms over 29 calls. A tile is a plain view with no input context, so the responder change costs ~100µs against the 62.9ms a live text field costs — the price is the input context, not the responder change | already deferred 10ms, with a comment describing the symptom ("creates a delay in showing the main window") without naming the cause. Nothing more to do |
+| `TilesView.requestTileResponder` — `makeFirstResponder(tile)` | in-process | latest selected or hovered tile | 0.10–0.16ms over 29 calls to focus a plain tile. Transferring focus away from a live text field has a separate input-context cost. | A single 10ms callback checks the session, destination, bound tile and search caret before moving first responder. |
 | `TilesPanel.show` — `alphaValue` + `makeKeyAndOrderFront` | WindowServer | summon | 14ms first summon, 7ms steady | unavoidable; it *is* the visible work |
 | `TilesPanel.updateContents` — `setContentSize`, `setFrameOrigin` | WindowServer | summon, every search keystroke | the IPC here is small: `setContentSize` 2-4ms on the first summon and under 1ms after, `repositionOrFreeze`'s `setFrameOrigin` under 1ms always. What the step actually costs is `TilesView.updateItemsAndLayout`, our own view layout: 22-29ms first summon, 2-6ms steady | nothing to do here as IPC. If this step ever needs to get faster it is a layout problem, not a round-trip problem |
 | `TilesPanel.orderOut` | WindowServer | dismissal | 3–9ms | unavoidable; visible work |
-| `KeyboardEvents.updateEscapeAbsorptionTap` — `CGEvent.tapIsEnabled` + `tapEnable` | WindowServer event server | dismissal | 0–8ms, and it sat ahead of the panel hide | moved from `beginHideUi` to `endHideUi` |
+| `KeyboardEvents.updateEscapeAbsorptionTap` — `CGEvent.tapIsEnabled` + `tapEnable` | WindowServer event server | dismissal | 0–8ms | `finishHideUi`, after the panel releases the keyboard |
 | `CursorEvents.toggle` / `TrackpadEvents.setAbsorbTapEnabled` — `CGEvent.tapEnable` | WindowServer event server | summon, dismissal | <1ms | fine as is; already at gesture boundaries only, never per event |
 | `ContextMenuEvents.toggle(true)` | in-process (`NotificationCenter`) | summon | 2ms on the first summon only | no IPC; first-call cost |
 | `PreviewPanel.show` — `setFrame`, `order(.below:)`, `level` | WindowServer | every selection change, when Preview is on (off by default) | over 25 scripted cycles: `setFrame` 1-2ms on 6 of them, `order(.below:)` 2ms and 6ms, `level` always under 1ms. `PreviewPanel.hide()`'s `orderOut`, taken when the selected window has no frame yet, cost 4-5ms | none. It is bounded and it is the visible work for that feature. `order(.below:)` could be skipped while the panel is already visible and already on a lower level, but the flicker it exists to prevent (#preview z-order, see the comment there) needs two monitors to reproduce, so that is not worth trading blind for ~4ms on a minority of keystrokes |
@@ -126,7 +129,7 @@ frame render.
 | Cycle with the keyboard | none by default | no step over 1ms across 25 scripted cycles | clean |
 | Cycle, Preview on | `PreviewPanel` `setFrame` / `order(.below:)` | 1-2ms and 2-6ms on a minority of keystrokes | bounded, and it is the visible work |
 | Type in search | **none** | 8-20ms per keystroke: `Windows.updateSearchQuery`'s `sort()` 1-4ms, `refreshUi` 1-4ms, `updateContents` 3-9ms, AppKit's frame render 3-19ms | the heaviest interaction, but it is layout, not IPC. `CachedUserDefaults` memoises, so no cfprefsd read per keystroke, and search only re-sorts — it does not rebuild the filters |
-| Mouse hover | none | `mouseLocationOutsideOfEventStream` is 0.0002ms mean and 0.0056ms worst over 300 separate runloop turns, so it is a local read, not a cursor query to the WindowServer. Tile hit-testing is a linear scan; `ensureTooltipsInstalled` is latched behind `tooltipsDirty` | clean. Do not "optimise" the location read by threading `cgEvent.location` through — there is nothing to win |
+| Mouse hover | Core Animation can wait for a drawing surface | In a 72-window 4K trace, 94 of 146 movement samples waited for surface synchronization. A second pointer read took microseconds but could return an older position than the delivered event. | Listen passively, reuse the button surfaces and commit their positions when the hovered tile changes. |
 | Scroll | none | the tap callback only filters continuous scroll and runs off-main | clean |
 | Trackpad gesture | `CGEvent.tapEnable` at gesture boundaries | under 1ms | already restricted to boundaries, never per event |
 | Context menu | none | the switcher opens no `NSMenu`; `ContextMenuEvents` only observes other menus' tracking notifications | nothing to audit |

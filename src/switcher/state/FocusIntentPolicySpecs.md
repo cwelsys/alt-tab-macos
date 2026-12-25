@@ -22,6 +22,17 @@ When the older operation's z-order call lands after the newer one's front-switch
 app while the old app's window sits on top. That split is only reachable because the two kinds of call can
 interleave; nothing else in `focus()` moves them apart.
 
+## Returning during a file drag
+
+On macOS 27.3, activating the drag source's app can restore its last key window
+even when the user chose another one. If the app is in the background, its last
+focused window is known and different, and the left button is still down,
+request AXMain on the target before activation. A failed request does not
+prevent the normal switch. A newer intent supersedes this step too.
+
+FX-36 verifies the round trip, one file delivered on mouse-up, and typing into
+the selected window without clicking. I-27 keeps the same-app path independent.
+
 ## The rule
 
 - a request supersedes every earlier one, and only the newest may act — an operation checks before each step,
@@ -48,6 +59,13 @@ has run (`WindowServerEvents.readFocusedWindowAfterFocusing`). A repair that re-
 therefore visible in the next switcher as the window the user is actually in, rather than hidden behind an
 order that claims the switch succeeded (#6055).
 
+On macOS 27.3 the target app can report its focused window before Workspace delivers the activation
+notification. If the read also observes that app in front, apply both observations together. Discard a
+superseded read before it can clear the newer request or update the order. The app's own notification
+can confirm the exact requested window. Record the visit as soon as both the activation and the
+notification have arrived for the same request. SP-09 exercises two quick return switches with
+another window of the same app on a different desktop.
+
 ## What is still awaited
 
 A request also records that AltTab is now waiting to hear where focus landed, until the read answers for that
@@ -63,6 +81,13 @@ that lands first names the window being left, exactly like the cached answer. An
 of the awaited app is therefore asked again, up to three times 100ms apart, and believed only if it persists:
 then it is a switch that did not take (#6055). Measured in a macOS 27 VM (2026-10-04): the read 7ms after the
 switch named Finder's previous window and left it second in the order, above the window the user came from.
+
+A busy app can also run out the read's 250ms cap. That is not an answer: the activation has already deferred to
+this read, and an app that recovers posts no focus change of its own, so dropping it left the order on the
+window the user came from until something else made the app speak. The read is asked again with the
+scheduler's backoff (200ms, 1s, 2s, then every 5s), within its 60-second retry budget. Measured in a macOS 27 VM
+(2026-10-21) with Finder stopped for 5s after an alt-tab: the read timed out and the order never moved; with
+the read asked again, it landed on the first try after Finder resumed.
 
 Nothing else in AltTab may act on a switch it has not heard back about. A second alt-tab that beats the
 answer finds the order unmoved and picks the same window again, which is what the user sees on screen
@@ -138,6 +163,9 @@ focus. `testDeferredRaiseStopsAfterTheDeadlineOrANewerAltTab` covers delayed and
   window that kept focus, and after the rereads that is what the order shows.
 - **testOnlyAnAnswerAboutTheAwaitedSwitchIsAskedAgain** — another app, an app with no answer, nothing awaited,
   or a wait past the horizon: the answer is taken as it is.
+- **testFocusedWindowReadPropagatesOnlyBusyErrors** — a read cut short by the cap preserves the exact busy
+  error for the scheduler; other errors become no window, and successful answers (including nil) are preserved.
+  This unit test does not execute the scheduler's retries or macOS focus delivery.
 - **testAnUnansweredSwitchStopsBeingAwaitedAtTheHorizon** — an operation that bailed before its read never
   answers, and the wait expires rather than holding every later activation of that app.
 - **testCurrentTargetCoveredByAnotherAppNeedsARaise** — the captured failure: the target app is front while

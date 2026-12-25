@@ -12,7 +12,7 @@ class GeneralTab {
     static func initTab() -> NSView {
         let startAtLogin = TableGroupView.Row(leftTitle: NSLocalizedString("Start at login", comment: ""),
             rightViews: [LabelAndControl.makeSwitch("startAtLogin")])
-        menubarIconDropdown = LabelAndControl.makeDropdown("menubarIcon", MenubarIconPreference.allCases)
+        menubarIconDropdown = makeMenubarIconDropdown()
         menuIconShownToggle = LabelAndControl.makeSwitch("menubarIconShown")
         let menubarIcon = TableGroupView.Row(leftTitle: NSLocalizedString("Menubar icon", comment: ""),
             rightViews: [
@@ -27,16 +27,6 @@ class GeneralTab {
         crashPolicyDropdown = LabelAndControl.makeDropdown("crashPolicy", CrashPolicyPreference.allCases)
         let crashPolicy = TableGroupView.Row(leftTitle: NSLocalizedString("Crash reports policy", comment: ""),
             rightViews: [crashPolicyDropdown!])
-        for i in 0..<MenubarIconPreference.allCases.count {
-            let image = NSImage.initCopy("menubar-\(i)")
-            image.isTemplate = MenubarIconPreference.allCases[i].isTemplate
-            image.size = NSSize(width: 22, height: 22)
-            menubarIconDropdown!.item(at: i)!.image = image
-        }
-        let cell = menubarIconDropdown!.cell! as! NSPopUpButtonCell
-        cell.bezelStyle = .regularSquare
-        cell.arrowPosition = .arrowAtBottom
-        cell.imagePosition = .imageOnly
         let captureWindowsInBackground = TableGroupView.Row(leftTitle: NSLocalizedString("Capture windows in the background", comment: ""),
             subTitle: NSLocalizedString("When disabled, avoids the macOS purple screen-recording indicator, and avoids flickers when playing DRM video. Thumbnails will be less up-to-date.", comment: ""),
             rightViews: [LabelAndControl.makeSwitch("captureWindowsInBackground")])
@@ -57,13 +47,38 @@ class GeneralTab {
         exportButton.onAction = { _ in exportSettings() }
         let importButton = NSButton(title: NSLocalizedString("Import settings…", comment: ""), target: nil, action: nil)
         importButton.onAction = { _ in importSettings() }
-        let resetButton = NSButton(title: NSLocalizedString("Reset settings and restart…", comment: ""), target: nil, action: nil)
+        let resetButton = NSButton(title: NSLocalizedString("Reset settings and restart", comment: "") + "…", target: nil, action: nil)
         resetButton.bezelStyle = .rounded
         resetButton.hasDestructiveAction = true
         resetButton.onAction = { _ in resetPreferences() }
         let tools = StackView([exportButton, importButton, resetButton], .horizontal)
         let view = TableGroupSetView(originalViews: [table, tools], padding: 0, bottomPadding: 0)
         return view
+    }
+
+    private static func makeMenubarIconDropdown() -> NSPopUpButton {
+        let dropdown = PopupButtonLikeSystemSettings()
+        dropdown.identifier = NSUserInterfaceItemIdentifier("menubarIcon")
+        for icon in MenubarIconPreference.displayOrder {
+            dropdown.addItem(withTitle: icon.localizedString)
+            let item = dropdown.lastItem!
+            item.tag = icon.index
+            let image = NSImage.initCopy("menubar-\(item.tag)")
+            image.isTemplate = icon.isTemplate
+            image.size = NSSize(width: 22, height: 22)
+            item.image = image
+        }
+        let cell = dropdown.cell! as! NSPopUpButtonCell
+        cell.bezelStyle = .regularSquare
+        cell.arrowPosition = .arrowAtBottom
+        cell.imagePosition = .imageOnly
+        dropdown.selectItem(withTag: Preferences.menubarIcon.index)
+        dropdown.onAction = { control in
+            guard let item = (control as? NSPopUpButton)?.selectedItem, item.tag != Preferences.menubarIcon.index else { return }
+            Preferences.set("menubarIcon", String(item.tag))
+        }
+        SettingsSearchIndex.registerTarget(SettingsWindow.highlightTarget(dropdown))
+        return dropdown
     }
 
     static func cleanup() {
@@ -74,7 +89,7 @@ class GeneralTab {
     }
 
     static func refreshControlsFromPreferences() {
-        menubarIconDropdown?.selectItem(at: CachedUserDefaults.intFromMacroPref("menubarIcon", MenubarIconPreference.allCases))
+        menubarIconDropdown?.selectItem(withTag: Preferences.menubarIcon.index)
         menubarIconDropdown?.isEnabled = Preferences.menubarIconShown
         updatesPolicyDropdown?.selectItem(at: CachedUserDefaults.intFromMacroPref("updatePolicy", UpdatePolicyPreference.allCases))
         crashPolicyDropdown?.selectItem(at: CachedUserDefaults.intFromMacroPref("crashPolicy", CrashPolicyPreference.allCases))
@@ -89,7 +104,8 @@ class GeneralTab {
         cancelButton.keyEquivalent = "\u{1b}" // Escape
         let resetButton = alert.addButton(withTitle: NSLocalizedString("Reset settings and restart", comment: ""))
         resetButton.hasDestructiveAction = true
-        if alert.runModal() == .alertSecondButtonReturn {
+        alert.present(attachedTo: SettingsWindow.shared) {
+            guard $0 == .alertSecondButtonReturn else { return }
             Preferences.resetAll()
             App.restart()
         }
@@ -106,20 +122,22 @@ class GeneralTab {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(App.bundleIdentifier).plist"
         panel.allowedContentTypes = [.propertyList]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        NSDictionary(dictionary: Preferences.all).write(to: url, atomically: true)
+        presentPanel(panel) { NSDictionary(dictionary: Preferences.all).write(to: $0, atomically: true) }
     }
 
     private static func importSettings() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.propertyList]
         panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        presentPanel(panel) { importSettings(from: $0) }
+    }
+
+    private static func importSettings(from url: URL) {
         guard let dict = NSDictionary(contentsOf: url) as? [String: Any] else {
             let alert = NSAlert()
             alert.alertStyle = .critical
             alert.messageText = NSLocalizedString("Failed to import settings", comment: "")
-            alert.runModal()
+            alert.present(attachedTo: SettingsWindow.shared) { _ in }
             return
         }
         let filtered = dict.filter { Preferences.ownedKeys.contains($0.key) }
@@ -133,9 +151,20 @@ class GeneralTab {
         alert.addButton(withTitle: NSLocalizedString("Restart Now", comment: ""))
         let laterButton = alert.addButton(withTitle: NSLocalizedString("Later", comment: ""))
         laterButton.keyEquivalent = "\u{1b}" // Escape
-        if alert.runModal() == .alertFirstButtonReturn {
-            App.restart()
+        alert.present(attachedTo: SettingsWindow.shared) {
+            if $0 == .alertFirstButtonReturn { App.restart() }
         }
+    }
+
+    /// Attached to Settings when it is on screen, like this tab's alerts. The choice is handled on the next turn,
+    /// once the panel has left, so an alert that follows can take its place as the sheet.
+    private static func presentPanel(_ panel: NSSavePanel, _ onChoice: @escaping (URL) -> Void) {
+        let handle = { (response: NSApplication.ModalResponse) in
+            guard response == .OK, let url = panel.url else { return }
+            DispatchQueue.main.async { onChoice(url) }
+        }
+        guard let settings = SettingsWindow.shared, settings.isVisible else { return handle(panel.runModal()) }
+        panel.beginSheetModal(for: settings, completionHandler: handle)
     }
 
     // periphery:ignore:parameters sender - LabelAndControl callback signature
@@ -149,8 +178,8 @@ class GeneralTab {
         alert.addButton(withTitle: NSLocalizedString("Restart Now", comment: ""))
         let laterButton = alert.addButton(withTitle: NSLocalizedString("Later", comment: ""))
         laterButton.keyEquivalent = "\u{1b}" // Escape
-        if alert.runModal() == .alertFirstButtonReturn {
-            App.restart()
+        alert.present(attachedTo: SettingsWindow.shared) {
+            if $0 == .alertFirstButtonReturn { App.restart() }
         }
     }
 }

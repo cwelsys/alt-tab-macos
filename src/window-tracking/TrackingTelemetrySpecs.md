@@ -5,7 +5,8 @@ attention decisions that were committed and refused. It is written after decisio
 recorder that owns nothing — the deciding is `AttentionEngine`'s (`AttentionOrderSpecs.md`). Switching
 telemetry off cannot change what AltTab does.
 
-Both consumers are CLI: `--qa-state` reads `summary`, `--qa-telemetry` drains the ring.
+Both consumers are CLI: `--qa-state` reads `summary`, `--qa-telemetry` drains the ring. Both are debug-only, so a
+release build records nothing and its tests run in Debug only.
 
 ## Record schema
 
@@ -37,4 +38,7 @@ Both consumers are CLI: `--qa-state` reads `summary`, `--qa-telemetry` drains th
 ## Session tap
 
 - installed/enabled are lifecycle facts; decoded and invalid counts are per event
-- an event that failed to decode is counted, never guessed at
+- AltTab reads the click target independently of the record length. Debug builds include
+  the byte length from field 50 when available, even for an invalid target. CF-08 and CF-09
+  flag unverified lengths in QA and check the clicked window and its owner independently
+  of whether AX later reports the right window.

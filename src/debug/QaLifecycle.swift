@@ -7,6 +7,7 @@ enum QaLifecycle {
     static let session = CommandLine.arguments.first { $0.hasPrefix("--qa-lifecycle-session=") }
         .flatMap { UUID(uuidString: String($0.dropFirst("--qa-lifecycle-session=".count)))?.uuidString }
     static var enabled: Bool { session != nil }
+    static var defaultsSuite: String { "\(App.bundleIdentifier).qa.lifecycle.\(session!)" }
     static var finishedLaunching = false
     static var actions = [String]()
     static var launchCount = 0
@@ -22,6 +23,13 @@ enum QaLifecycle {
         default: return [true, true, false, false]
         }
     }()
+
+    private static var partialAccess = false
+    static func controlAccess() -> AccessibilityPermission.Access {
+        permissionLock.lock()
+        defer { permissionLock.unlock() }
+        return permissionValues[0] ? .full : (partialAccess ? .partial : .ungranted)
+    }
 
     static func permission(_ index: Int) -> Bool {
         permissionLock.lock()
@@ -48,7 +56,10 @@ enum QaLifecycle {
         var key: String?
         var value: String?
         var accessibility: Bool?
+        var partialAccess: Bool?
+        var guideScene: PermissionGuide.Snapshot?
         var screenRecording: Bool?
+        var failures: Int?
     }
 
     struct Surface: Codable {
@@ -62,6 +73,11 @@ enum QaLifecycle {
     }
 
     struct Snapshot: Codable {
+        var permissionGuideScenes = true
+        var permissionAnchor: CGRect? = PermissionGuide.anchorForQA
+        var permissionHint: String? = PermissionGuide.hintForQA
+        var recoveryFailures: Int? = StartupRecovery.recordedFailuresForQa
+        var recoveryPending: Bool? = StartupRecovery.retryDelay != nil
         let session: String
         let pid: Int32
         let ready: Bool
@@ -95,11 +111,15 @@ enum QaLifecycle {
         case "startup": App.replayFirstLaunchForQa()
         case "permissions":
             permissionLock.lock()
-            if let value = r.accessibility { permissionValues[0] = value }
+            if let value = r.accessibility { permissionValues[0] = value; partialAccess = false }
+            if let value = r.partialAccess { partialAccess = value }
             if let value = r.screenRecording { permissionValues[1] = value }
             permissionLock.unlock()
             SystemPermissions.checkPermissionsSoon()
+        case "permission-guide-scene": PermissionGuide.sceneForQA = r.guideScene
+        case "dismiss-permission-guide": PermissionGuide.dismissForQA()
         case "open-permissions": App.showPermissionsWindow()
+        case "open-settings": App.showSettingsWindow()
         case "request-accessibility": AccessibilityPermission.request()
         case "request-screen": ScreenRecordingPermission.request()
         case "skip-screen": ScreenRecordingPermission.waive()
@@ -108,6 +128,8 @@ enum QaLifecycle {
         case "preference":
             guard let key = r.key, let value = r.value, ["appearanceStyle", "appearanceSize", "shortcutStyle", "screenRecordingPermissionSkipped"].contains(key) else { throw QaError("Unsupported preference") }
             Preferences.set(key, value)
+        case "input-failure":
+            try StartupRecovery.configureForQa(control: r.text ?? "", recoverAfter: r.failures)
         case "close": closeSurfaces()
         default: throw QaError("Unknown lifecycle action")
         }
@@ -161,6 +183,11 @@ enum QaLifecycle {
     static func cleanup(_ session: String) -> Int32 {
         guard let id = UUID(uuidString: session)?.uuidString else { return 2 }
         let name = App.bundleIdentifier + ".qa.lifecycle." + id
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(App.bundleIdentifier + "/qa/" + id)
+        if FileManager.default.fileExists(atPath: root.path) {
+            do { try FileManager.default.removeItem(at: root) } catch { return 1 }
+        }
         UserDefaults.standard.removePersistentDomain(forName: name)
         return UserDefaults.standard.synchronize() ? 0 : 1
     }

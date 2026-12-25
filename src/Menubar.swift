@@ -1,22 +1,26 @@
 import Cocoa
 
 class Menubar {
-    static var statusItem: NSStatusItem!
+    static var statusItem: NSStatusItem? { statusItemLifecycle.item }
+    private(set) static var isInitialized = false
     static var menu: NSMenu!
     static var permissionCalloutMenuItems: [NSMenuItem]?
     private static var permissionCallout: PermissionCallout?
     private static let menuDelegate = MenubarMenuDelegate()
-    private static var isVisibleObserver: NSKeyValueObservation?
+    private static let statusItemLifecycle = StatusItemLifecycle(
+        create: makeStatusItem, update: loadPreferredIcon, observeRemoval: observeRemovalFromMenubar,
+        remove: removeStatusItem, onUserRemoval: {
+            Preferences.set("menubarIconShown", "false")
+            GeneralTab.menuIconShownToggle?.setSilently(.off)
+            GeneralTab.menubarIconDropdown?.isEnabled = false
+        })
 
     @discardableResult
-    static func addMenuItem(_ title: String, _ action: Selector, _ keyEquivalent: String, _ symbolName: String?, _ color: NSColor? = nil, _ target: AnyObject? = nil) -> NSMenuItem {
+    private static func addMenuItem(_ title: String, _ action: Selector, _ keyEquivalent: String, _ target: AnyObject) -> NSMenuItem {
         let item = menu.addItem(withTitle: title, action: action, keyEquivalent: keyEquivalent)
         item.target = target
-        if #available(macOS 26.0, *), let symbolName {
-            item.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
-            if let color {
-                item.image = item.image?.withSymbolConfiguration(.init(paletteColors: [color]))
-            }
+        if #available(macOS 27.0, *) {
+            item.preferredImageVisibility = .hidden
         }
         return item
     }
@@ -31,30 +35,35 @@ class Menubar {
         permissionCalloutMenuItem.view = callout
         let calloutSeparator = NSMenuItem.separator()
         permissionCalloutMenuItems = [permissionCalloutMenuItem, calloutSeparator]
-        addMenuItem(NSLocalizedString("Show", comment: "Menubar option"), #selector(App.showUiFromShortcut0), "", "eye", nil, App.self)
+        addMenuItem(NSLocalizedString("Show", comment: "Menubar option"), #selector(App.showUiFromShortcut0), "", App.self)
         menu.addItem(NSMenuItem.separator())
-        addMenuItem(NSLocalizedString("Settings…", comment: "Menubar option"), #selector(App.showSettingsWindow), ",", "gear", nil, App.self)
-        addMenuItem(NSLocalizedString("Check for updates…", comment: "Menubar option"), #selector(App.checkForUpdatesNow), "", "checkmark.arrow.trianglehead.clockwise", nil, App.self)
-        addMenuItem(NSLocalizedString("Check permissions…", comment: "Menubar option"), #selector(App.checkPermissions), "", "hand.raised", nil, App.self)
+        addMenuItem(NSLocalizedString("Settings…", comment: "Menubar option"), #selector(App.showSettingsWindow), ",", App.self)
+        addMenuItem(NSLocalizedString("Check for updates…", comment: "Menubar option"), #selector(App.checkForUpdatesNow), "", App.self)
+        addMenuItem(NSLocalizedString("Check permissions…", comment: "Menubar option"), #selector(App.checkPermissions), "", App.self)
         menu.addItem(NSMenuItem.separator())
-        addMenuItem(String(format: NSLocalizedString("About %@", comment: "Menubar option. %@ is AltTab"), App.name), #selector(App.showAboutWindow), "", "info.circle", nil, App.self)
-        addMenuItem(NSLocalizedString("Debug tools", comment: "Menubar option"), #selector(App.showDebugWindow), "", "scope", nil, App.self)
-        addMenuItem(NSLocalizedString("Send feedback…", comment: "Menubar option"), #selector(App.showFeedbackPanel), "", "text.bubble", nil, App.self)
+        addMenuItem(String(format: NSLocalizedString("About %@", comment: "Menubar option. %@ is AltTab"), App.name), #selector(presentApplicationInfo), "", self)
+        addMenuItem(NSLocalizedString("Debug Logs", comment: "Menubar option"), #selector(App.showDebugLogsWindow), "", App.self)
+        addMenuItem(NSLocalizedString("Send feedback", comment: "Menubar option") + "…", #selector(App.showFeedbackPanel), "", App.self)
         menu.addItem(NSMenuItem.separator())
-        addMenuItem(String(format: NSLocalizedString("Quit %@", comment: "%@ is AltTab"), App.name), #selector(NSApplication.terminate(_:)), "q", nil) // "xmark.rectangle" is not necessary; macos automatically recognizes Quit
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button!.target = self
-        statusItem.button!.action = #selector(statusItemOnClick)
-        statusItem.button!.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        addMenuItem(String(format: NSLocalizedString("Quit %@", comment: "%@ is AltTab"), App.name), #selector(quit(_:)), "q", self)
+        isInitialized = true
         // Apply icon prefs eagerly here, while the status item is still being added to the
         // menubar. Doing it later (from PreferencesEvents.initialize) sets `button.image` after
         // the WindowServer has already laid the menubar out at its imageless default size, then
         // invalidates NSStatusBarContentView mid-FBS-scene-update — `_NSDetectedLayoutRecursion`.
         applyMenubarIconPreferences()
-        observeRemovalFromMenubar()
         #if DEBUG
         installQAMenuMiddleClickMonitor()
         #endif
+    }
+
+    // Tahoe infers symbols for About and Quit from their action selectors.
+    @objc private static func presentApplicationInfo() {
+        App.showAboutWindow()
+    }
+
+    @objc private static func quit(_ sender: NSMenuItem) {
+        App.shared.terminate(sender)
     }
 
     #if DEBUG
@@ -116,13 +125,15 @@ class Menubar {
     /// letting AppKit position the menu and highlight the icon. Clearing `menu` on the next line is
     /// safe because `performClick` doesn't return until menu tracking ends.
     static func popUpMenu() {
+        guard let statusItem else { return }
         statusItem.menu = menu
         statusItem.button!.performClick(nil)
         statusItem.menu = nil
     }
 
     static func menubarIconCallback(_: NSControl?) {
-        guard statusItem != nil else { return }
+        // A hidden icon must still allow preference changes to recreate the status item.
+        guard isInitialized else { return }
         applyMenubarIconPreferences()
         if let menubarIconDropdown = GeneralTab.menubarIconDropdown {
             menubarIconDropdown.isEnabled = Preferences.menubarIconShown
@@ -130,24 +141,34 @@ class Menubar {
     }
 
     static private func applyMenubarIconPreferences() {
-        if Preferences.menubarIconShown {
-            loadPreferredIcon()
-        } else {
-            statusItem.isVisible = false
-        }
+        statusItemLifecycle.setVisible(Preferences.menubarIconShown)
+    }
+
+    private static func makeStatusItem() -> NSStatusItem {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button!.target = self
+        item.button!.action = #selector(statusItemOnClick)
+        item.button!.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        return item
+    }
+
+    private static func removeStatusItem(_ item: NSStatusItem) {
+        // A retained hidden item was reported to intercept Apple-menu clicks on macOS 15.8.1
+        // (#6142). Remove it from NSStatusBar and release our reference when hiding it.
+        NSStatusBar.system.removeStatusItem(item)
     }
 
     // The user can ⌘-drag the icon off the menubar (enabled by `.removalAllowed`). When that
     // happens, `isVisible` flips true→false and we persist the preference. Observing here in
     // `Menubar` rather than in `GeneralTab` means we react whether or not Settings is open.
-    static private func observeRemovalFromMenubar() {
-        statusItem.behavior = .removalAllowed
-        isVisibleObserver = statusItem.observe(\.isVisible, options: [.old, .new]) { _, change in
+    static private func observeRemovalFromMenubar(_ item: NSStatusItem, onRemoval: @escaping () -> Void) -> (() -> Void) {
+        item.behavior = .removalAllowed
+        let observation = item.observe(\.isVisible, options: [.old, .new]) { _, change in
             if change.oldValue == true && change.newValue == false {
-                Preferences.set("menubarIconShown", "false")
-                GeneralTab.menuIconShownToggle?.setSilently(.off)
+                onRemoval()
             }
         }
+        return { observation.invalidate() }
     }
 
     /// `NSStatusBar.system.thickness`: the status item working area, 22pt on every macOS so far
@@ -156,7 +177,7 @@ class Menubar {
     /// The vector PDFs render at the screen's backing scale without changing the button's size.
     private static let iconSize = CGFloat(22)
 
-    static private func loadPreferredIcon() {
+    static private func loadPreferredIcon(_ statusItem: NSStatusItem) {
         let i = Preferences.menubarIcon.indexAsString
         let image = NSImage(named: "menubar-\(i)")!
         image.isTemplate = Preferences.menubarIcon.isTemplate

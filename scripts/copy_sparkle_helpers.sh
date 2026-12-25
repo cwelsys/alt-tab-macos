@@ -64,9 +64,19 @@ cp    "$SRCROOT/vendor/Sparkle/Helpers/Autoupdate"  "$SPARKLE_VERSIONED/"
     ln -sfn Versions/Current/Updater.app Updater.app
 )
 
+# Removed or renamed locales can survive incremental SPM builds. An old zh_CN catalog takes
+# precedence over zh-CN at runtime, so prune obsolete catalogs before either framework copy.
+for resources in "$SPM_BUNDLE/Contents/Resources" "$SPARKLE_VERSIONED/Resources" "$SPARKLE_PKG/Resources"; do
+    for locale in "$resources"/*.lproj; do
+        [ -d "$locale" ] || continue
+        name="$(basename "$locale")"
+        if [ "$name" != Base.lproj ] && [ ! -d "$SRCROOT/vendor/Sparkle/Sources/Sparkle/$name" ]; then
+            rm -rf "$locale"
+        fi
+    done
+done
 # Mirror SPM-generated resource bundle (lprojs + nibs + css) into the framework.
-# Read from the SPM output ($BUILT_PRODUCTS_DIR/Sparkle_Sparkle.bundle), which exists before
-# Xcode copies it to $APP_RES — avoids ordering races on incremental builds.
+# Use the SPM output as the source because the embedded copy is removed below.
 # rsync (not mv) tolerates pre-existing dirs from prior builds. --force lets it replace a stale
 # directory with a file of the same name, which a warm DerivedData needs whenever
 # MACOSX_DEPLOYMENT_TARGET moves: ibtool emits a .nib as a bundle directory for older targets and
@@ -75,8 +85,9 @@ if [ -d "$SPM_BUNDLE/Contents/Resources" ]; then
     rsync -a --force "$SPM_BUNDLE/Contents/Resources/" "$SPARKLE_VERSIONED/Resources/"
 fi
 
-# Xcode also copies Sparkle_Sparkle.bundle into $APP_RES (we can't disable that auto-embed).
-# Remove that redundant copy so the framework is the single source of truth at runtime.
+# The embedded resource bundle and framework executable are both Xcode phase inputs. An incremental
+# build can recopy either one while the vendor helpers are unchanged. Remove the redundant bundle
+# after that copy and sign the framework after its final edit.
 rm -rf "$APP_RES/Sparkle_Sparkle.bundle"
 
 # Mirror resources into the PackageFrameworks copy so Debug builds (which load Sparkle.framework

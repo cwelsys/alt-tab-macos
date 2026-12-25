@@ -44,8 +44,6 @@ enum Symbols: String {
     case sunMax = "􀆭"                // sun.max
     case moonFill = "􀆺"              // moon.fill
     case laptopcomputer = "􀟛"        // laptopcomputer
-    // Pro badge dot on the menubar status icon
-    case starFill = "􀋃"              // star.fill
 }
 
 class TileFontIconView: NSView {
@@ -93,7 +91,7 @@ class TileFontIconView: NSView {
     }
 
     private let rendering: Rendering
-    private let symbolSize: CGFloat
+    let symbolSize: CGFloat
     private let symbolColor: NSColor
     private let badgeFillColor: NSColor
     private let badgeTextColor: NSColor

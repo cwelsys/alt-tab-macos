@@ -195,6 +195,22 @@ final class AxObserverHealthTests: XCTestCase {
         XCTAssertEqual(state.entry(for: process)?.notifications[.focusedWindowChanged], .unattempted)
     }
 
+    /// Nothing in cooldown, nothing to tick for: a healthy machine schedules no recovery wake-up at all.
+    func testRecoveryTickIsOwedOnlyWhileSomethingWaitsOutACooldown() {
+        var state = state([process, other])
+        XCTAssertFalse(state.awaitsRecovery)
+        let generation = begin(&state, process)
+        _ = complete(&state, process, generation, .focusedWindowChanged, .failed(.cannotComplete), 0)
+        XCTAssertTrue(state.awaitsRecovery)
+        _ = AxObserverHealth.reduce(&state, .cooldownElapsed(process, at: time(10)), policy: policy)
+        XCTAssertFalse(state.awaitsRecovery)
+        guard case let .observerCreationStarted(creation) = AxObserverHealth.reduce(&state,
+            .beginObserverCreation(other, at: time(0)), policy: policy) else { return XCTFail("creation did not start") }
+        _ = AxObserverHealth.reduce(&state, .observerCreationResult(other, observerGeneration: creation,
+            error: .genericFailure, at: time(0)), policy: policy)
+        XCTAssertTrue(state.awaitsRecovery)
+    }
+
     func testEveryBoundedRecoveryTriggerTransitionsWhenPermitted() {
         let triggers: [AxRecoveryTrigger] = [.processBecameFrontmost, .wake, .unlock, .recoveryTick]
         for trigger in triggers {
@@ -241,10 +257,25 @@ final class AxObserverHealthTests: XCTestCase {
         }
     }
 
+    func testOneRefusalWithFullAccessDoesNotDisableFocusForNewApps() {
+        var state = state([process])
+        let generation = begin(&state, process)
+        let refusal = AxObserverError.accessDenied(hasFullAccess: true)
+        XCTAssertEqual(complete(&state, process, generation, .focusedWindowChanged, .failed(refusal)),
+                       .retryScheduled(.focusedWindowChanged, at: time(10), sparse: false))
+        XCTAssertFalse(state.hasGlobalPermissionFailure)
+        _ = AxObserverHealth.reduce(&state, .processStarted(other), policy: policy)
+        let otherGeneration = begin(&state, other)
+        XCTAssertNotEqual(otherGeneration, 0)
+        XCTAssertEqual(complete(&state, other, otherGeneration, .focusedWindowChanged, .success),
+                       .capabilitySubscribed(.focusedWindowChanged))
+    }
+
     func testApiDisabledGatesEveryPidUntilGlobalRecovery() {
         var state = state([process, other])
         let generation = begin(&state, process)
-        XCTAssertEqual(complete(&state, process, generation, .focusedWindowChanged, .failed(.apiDisabled)),
+        let refusal = AxObserverError.accessDenied(hasFullAccess: false)
+        XCTAssertEqual(complete(&state, process, generation, .focusedWindowChanged, .failed(refusal)),
                        .globalPermissionFailed)
         XCTAssertTrue(state.hasGlobalPermissionFailure)
         XCTAssertEqual(state.entry(for: other)?.lifecycle, .globalPermissionFailure)

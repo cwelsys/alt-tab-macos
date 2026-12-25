@@ -4,17 +4,10 @@ import Cocoa
 final class QAMenu: NSPanel {
     static var shared: QAMenu?
     private let stack = NSStackView()
-    private let onboardingSectionContent = NSStackView()
-    private var onboardingDisclosure: NSButton!
-    private let corruptedSectionContent = NSStackView()
-    private var corruptedDisclosure: NSButton!
 
     private static let autosaveName = "QAMenu"
     private static let openSettingsOnLaunchKey = "debug.openSettingsOnLaunch"
-    private static let onboardingSectionExpandedKey = "debug.onboardingSectionExpanded"
-    private static let corruptedSectionExpandedKey = "debug.corruptedSectionExpanded"
     private static let graphEnabledKey = "debug.graphEnabled"
-    private static let sectionSpacing: CGFloat = 16
 
     static var openSettingsOnLaunch: Bool {
         UserDefaults.standard.bool(forKey: openSettingsOnLaunchKey)
@@ -104,99 +97,45 @@ final class QAMenu: NSPanel {
         topRow.addView(quitButton, in: .trailing)
         stack.addArrangedSubview(topRow)
         topRow.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -stack.edgeInsets.right).isActive = true
-        stack.addArrangedSubview(graphCheckbox)
-        stack.addArrangedSubview(langDropdown)
-        addOnboardingButtons()
-        addCorruptedSettingsButtons()
+        stack.addArrangedSubview(row([langDropdown, graphCheckbox]))
+        addOnboardingRow()
     }
 
-    private func addCorruptedSettingsButtons() {
-        let isExpanded = UserDefaults.standard.object(forKey: Self.corruptedSectionExpandedKey) as? Bool ?? false
-        corruptedDisclosure = NSButton(title: "", target: nil, action: nil)
-        corruptedDisclosure.bezelStyle = .disclosure
-        corruptedDisclosure.setButtonType(.pushOnPushOff)
-        corruptedDisclosure.state = isExpanded ? .on : .off
-        corruptedDisclosure.onAction = { [weak self] _ in
-            guard let self else { return }
-            let expanded = self.corruptedDisclosure.state == .on
-            UserDefaults.standard.set(expanded, forKey: Self.corruptedSectionExpandedKey)
-            self.corruptedSectionContent.isHidden = !expanded
-            self.sizeToFitContent()
-        }
-        if let prior = stack.arrangedSubviews.last {
-            stack.setCustomSpacing(Self.sectionSpacing, after: prior)
-        }
-        let header = NSStackView(views: [corruptedDisclosure, sectionLabel("Corrupted settings file")])
-        header.orientation = .horizontal
-        header.spacing = 4
-        stack.addArrangedSubview(header)
-        stack.setCustomSpacing(Self.sectionSpacing, after: header)
-
-        corruptedSectionContent.orientation = .vertical
-        corruptedSectionContent.alignment = .leading
-        corruptedSectionContent.spacing = 8
-        corruptedSectionContent.isHidden = !isExpanded
-        stack.addArrangedSubview(corruptedSectionContent)
-
-        corruptedSectionContent.addArrangedSubview(sectionLabel("Show “can’t save settings” dialog:"))
-        let dialogRow = NSStackView(views: [
-            makeButton("Symlink") { PreferencesPersistenceCheck.debugShowDialog(symlinked: true) },
-            makeButton("Unwritable") { PreferencesPersistenceCheck.debugShowDialog(symlinked: false) },
-        ])
-        dialogRow.orientation = .horizontal
-        dialogRow.spacing = 4
-        corruptedSectionContent.addArrangedSubview(dialogRow)
-    }
-
-    /// Wipe every UserDefaults suite the app uses, so the next launch behaves exactly like a brand-new install.
+    /// Wipe every UserDefaults suite the app uses,
+    /// so the next launch behaves exactly like a brand-new install.
     private static func mockFreshInstall() {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Wipe AltTab's settings and usage history?"
+        alert.informativeText = "Removes everything stored for \(App.bundleIdentifier) on this Mac. Relaunch afterwards to start as a new install."
+        alert.addButton(withTitle: "Wipe")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
         UserDefaults.standard.removePersistentDomain(forName: App.bundleIdentifier)
         UserDefaults.standard.removePersistentDomain(forName: "\(App.bundleIdentifier).usage")
     }
 
-    private func addOnboardingButtons() {
-        let isExpanded = UserDefaults.standard.object(forKey: Self.onboardingSectionExpandedKey) as? Bool ?? false
-        onboardingDisclosure = NSButton(title: "", target: nil, action: nil)
-        onboardingDisclosure.bezelStyle = .disclosure
-        onboardingDisclosure.setButtonType(.pushOnPushOff)
-        onboardingDisclosure.state = isExpanded ? .on : .off
-        onboardingDisclosure.onAction = { [weak self] _ in
-            guard let self else { return }
-            let expanded = self.onboardingDisclosure.state == .on
-            UserDefaults.standard.set(expanded, forKey: Self.onboardingSectionExpandedKey)
-            self.onboardingSectionContent.isHidden = !expanded
-            self.sizeToFitContent()
-        }
-        if let prior = stack.arrangedSubviews.last {
-            stack.setCustomSpacing(Self.sectionSpacing, after: prior)
-        }
-        let header = NSStackView(views: [onboardingDisclosure, sectionLabel("Onboarding")])
-        header.orientation = .horizontal
-        header.spacing = 4
-        stack.addArrangedSubview(header)
-        stack.setCustomSpacing(Self.sectionSpacing, after: header)
-        onboardingSectionContent.orientation = .vertical
-        onboardingSectionContent.alignment = .leading
-        onboardingSectionContent.spacing = 8
-        onboardingSectionContent.isHidden = !isExpanded
-        stack.addArrangedSubview(onboardingSectionContent)
+    private func addOnboardingRow() {
         let searchHintButton = makeButton("Show search hint") { SearchDiscoveryHint.shared.showForQA() }
-        searchHintButton.toolTip = "Show once on the next Alt-Tab. Hold Alt for one second."
-        let row = NSStackView(views: [
+        let shortcutHintButton = makeButton("Show shortcut hint") { SearchDiscoveryHint.shared.showForQA(extraShortcut: true) }
+        for button in [searchHintButton, shortcutHintButton] {
+            button.toolTip = "Show once on the next Alt-Tab. Hold Alt for one second."
+        }
+        stack.addArrangedSubview(row([
             makeButton("Onboarding") { _ = OnboardingPopover.show() },
             searchHintButton,
-            makeButton("Mock fresh install") { Self.mockFreshInstall() },
-        ])
-        row.orientation = .horizontal
-        row.spacing = 4
-        onboardingSectionContent.addArrangedSubview(row)
+            shortcutHintButton,
+            makeButton("Mock fresh install…") { Self.mockFreshInstall() },
+        ]))
     }
 
-    private func sectionLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 11, weight: .semibold)
-        label.textColor = .secondaryLabelColor
-        return label
+    // MARK: - Controls
+
+    private func row(_ views: [NSView]) -> NSStackView {
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.spacing = 4
+        return row
     }
 
     private func makeButton(_ title: String, action: @escaping () -> Void) -> NSButton {

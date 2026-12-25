@@ -22,6 +22,7 @@ class AxObserverRegistry {
 
     private var observers = [pid_t: ObserverEntry]()
     private var health = AxObserverHealthState()
+    private var recoveryTickArmed = false
     /// The pids whose observer currently holds a live `titleChanged` subscription. `health` belongs to the
     /// AX thread, but the decision "may this window's title read be skipped" is taken on main, on the event
     /// path, so the one bit main needs is mirrored here. An app missing from it is simply read the old way,
@@ -30,6 +31,7 @@ class AxObserverRegistry {
 
     private static let destroyCorrelations = ConcurrentMap<pid_t, AxDestroyCorrelation>()
 
+    #if DEBUG
     /// **Pids whose `elementDestroyed` deliveries are dropped on arrival**, so the app looks to the rest of
     /// AltTab exactly like one whose accessibility implementation accepted the subscription and never posts:
     /// the capability never turns on, and every close falls back to the WindowServer's order-out probe.
@@ -58,6 +60,7 @@ class AxObserverRegistry {
     static func destroysAreMuted(_ pid: pid_t) -> Bool {
         mutedDestroyPids.withLock { $0[pid] != nil }
     }
+    #endif
 
     /// **The join `AXUIElementDestroyed` needs.** Its element is dead by callback time, so it cannot be asked
     /// its wid — but `CFEqual` recognises it against the element AltTab cached for the window when it was
@@ -160,9 +163,7 @@ class AxObserverRegistry {
         var sourceInstalled = false
     }
 
-    /// AltTab's own process is excluded: a same-process AX read runs AppKit on the CALLING thread, and this
-    /// provider's whole point is to do that work off-main. `AXUIElement.onCorrectThread` exists for the reads
-    /// we cannot avoid; an observer we can simply not create.
+    /// AppKit supplies owned window changes through NativeWindowSource.
     func processStarted(_ pid: pid_t) {
         guard pid != AXUIElement.currentProcessPid else { return }
         let process = ProcessGeneration(pid: pid, generation: AttentionEngine.generation(of: pid))
@@ -197,16 +198,21 @@ class AxObserverRegistry {
 
     /// **The sparse recovery tick.** Every other trigger needs something to happen — an activation, a wake,
     /// an unlock. An app that was wedged and quietly starts answering again causes none of them, so without a
-    /// tick it stays quarantined until the user happens to activate it. The health policy refuses anything
-    /// not actually in cooldown, so this costs one pass over the table.
+    /// tick it stays quarantined until the user happens to activate it. It is armed only while something
+    /// waits out a cooldown (`awaitsRecovery`): with every app healthy, nothing wakes the CPU for it.
     func startRecoveryTicks() {
-        scheduleRecoveryTick()
+        onAxThread { self.armRecoveryTickIfNeeded() }
     }
 
-    private func scheduleRecoveryTick() {
+    /// AX thread only, like `recoveryTickArmed`.
+    private func armRecoveryTickIfNeeded() {
+        guard !recoveryTickArmed, health.awaitsRecovery else { return }
+        recoveryTickArmed = true
         BackgroundWork.axSemanticsThread?.asyncAfter(Self.recoveryTickInterval) { [weak self] in
-            self?.recoverAll(.recoveryTick)
-            self?.scheduleRecoveryTick()
+            guard let self else { return }
+            recoveryTickArmed = false
+            recoverAll(.recoveryTick)
+            onAxThread { self.armRecoveryTickIfNeeded() }
         }
     }
 
@@ -220,7 +226,7 @@ class AxObserverRegistry {
     /// healthy, so a wake costs one pass over the table and a subscription attempt only where one is owed.
     func recoverAll(_ trigger: AxRecoveryTrigger) {
         onAxThread {
-            if self.health.hasGlobalPermissionFailure, AXIsProcessTrusted() {
+            if self.health.hasGlobalPermissionFailure, AccessibilityPermission.status == .granted {
                 self.restoreGlobalPermission()
                 return
             }
@@ -295,6 +301,7 @@ class AxObserverRegistry {
 
     private func scheduleObserverCreationRetry(_ process: ProcessGeneration,
                                                _ deadline: MonotonicTimestamp) {
+        armRecoveryTickIfNeeded()
         let delay = Self.delay(until: deadline)
         BackgroundWork.axSemanticsThread?.asyncAfter(max(delay, 0)) {
             self.startObserverCreation(process)
@@ -375,6 +382,7 @@ class AxObserverRegistry {
     /// and the only thing retrying anything was the sparse tick — which is why a wedged app that started
     /// answering again took up to a tick plus a cooldown to come back.
     private func scheduleRetry(_ process: ProcessGeneration, _ deadline: MonotonicTimestamp) {
+        armRecoveryTickIfNeeded()
         let delay = Self.delay(until: deadline)
         BackgroundWork.axSemanticsThread?.asyncAfter(max(delay, 0)) {
             guard self.health.entry(for: process) != nil else { return }
@@ -496,8 +504,10 @@ class AxObserverRegistry {
     /// apps rebuild one while its window stays on screen (Chromium and Electron do it routinely), and
     /// condemning on that edge alone made a live QQ window vanish and return with no MRU history (#5785).
     private func windowDestroyed(_ process: ProcessGeneration, _ element: AXUIElement) {
+        #if DEBUG
         // Dropped BEFORE the match, so a muted app never proves delivery and never gains the capability.
         guard !Self.destroysAreMuted(process.pid) else { return }
+        #endif
         guard let wid = Self.trackedWid(of: element, pid: process.pid) else { return }
         Self.noteDestroy(pid: process.pid, wid: wid, at: ProcessInfo.processInfo.systemUptime)
         DispatchQueue.main.async {
@@ -674,12 +684,9 @@ class AxObserverRegistry {
     /// and must not mark the whole observer unhealthy; `.apiDisabled` is global and must not be hammered per
     /// pid.
     ///
-    /// **Only OUR permission being gone is global.** Measured: several processes on a machine with
-    /// Accessibility granted still answer `kAXErrorAPIDisabled` (-25211) for their own reasons. Passing
-    /// that straight through set the provider's global-permission flag and every later subscription for
-    /// EVERY app was refused before it was attempted — 138 successful subscriptions, then silence. So the
-    /// escalation is gated on `AXIsProcessTrusted`, and an individual app's refusal is a per-pid
-    /// temporary failure like any other.
+    /// One process can return -25211 with full access granted. On macOS 27.3 the in-process
+    /// trust check can also disagree with the fresh grant (S-02, S-06). Use the same permission
+    /// state for suspension and recovery. A mistaken suspension never sees a change of grant.
     private static func error(from result: AXError) -> AxObserverError {
         switch result {
         case .notificationUnsupported: return .notificationUnsupported
@@ -687,7 +694,7 @@ class AxObserverRegistry {
         case .cannotComplete: return .cannotComplete
         case .invalidUIElement: return .invalidUIElement
         case .invalidUIElementObserver: return .invalidObserver
-        case .apiDisabled: return AXIsProcessTrusted() ? .cannotComplete : .apiDisabled
+        case .apiDisabled: return .accessDenied(hasFullAccess: AccessibilityPermission.status == .granted)
         case .illegalArgument: return .invalidArgument
         default: return .genericFailure
         }
