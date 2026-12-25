@@ -366,6 +366,7 @@ class Window {
         guard !self.isOnAllSpaces else { return }
         guard let targetSpaceId = self.spaceIds.first, targetSpaceId != CGSSpaceID.max else { return }
         guard targetSpaceId != Spaces.currentSpaceId else { return }
+        guard !InstantSpaceSwipe.isSettling(currentSpaceId: Spaces.currentSpaceId) else { return }
         guard let screenSpaces = Spaces.screenSpacesMap.values.first(where: {
             $0.contains(targetSpaceId) && $0.contains(Spaces.currentSpaceId)
         }) else { return }
@@ -373,7 +374,7 @@ class Window {
               let targetIdx = screenSpaces.firstIndex(of: targetSpaceId) else { return }
         let steps = abs(targetIdx - currentIdx)
         let direction: InstantSpaceSwipeDirection = targetIdx > currentIdx ? .right : .left
-        InstantSpaceSwipe.fire(direction, steps: steps)
+        InstantSpaceSwipe.fire(direction, steps: steps, to: targetSpaceId)
     }
 
     /// `onFronted` runs on main once step 1 has fronted the target (see `TilesPanel.orderOutOnceFronted`).
